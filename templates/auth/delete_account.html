@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Delete Account — DocuSense-AI (PDF Analyzer){% endblock %}
+
+{% block content %}
+<div class="delete-container">
+    <div class="delete-card">
+        <div class="delete-header">
+            <h1>Delete Account</h1>
+            <p style="color: var(--text-secondary); font-size: 0.9rem; margin: 0;">Permanent account deletion and data removal</p>
+        </div>
+
+        <div class="delete-warning-box">
+            <h3>&#9888; Warning: This action is permanent and irreversible</h3>
+            <ul>
+                <li>Your user account record and credentials will be deleted immediately.</li>
+                <li>All PDF documents owned by your account will be permanently removed.</li>
+                <li>All associated document chunks, semantic vector embeddings, and AI summaries will be erased.</li>
+                <li>You will immediately be logged out and cannot recover this account.</li>
+                <li>Legacy unassigned documents and other users' records are not affected.</li>
+            </ul>
+        </div>
+
+        <form method="POST" action="{{ url_for('auth.delete_account') }}" novalidate>
+            {{ form.hidden_tag() }}
+
+            <div class="form-group">
+                <label class="form-label" for="password">Confirm Current Password</label>
+                <div class="input-with-icon">
+                    <span class="input-icon-prefix" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                        </svg>
+                    </span>
+                    {{ form.password(class="form-control", placeholder="Enter your current password", autocomplete="current-password") }}
+                </div>
+                {% if form.password.errors %}
+                    <div class="form-error">{{ form.password.errors[0] }}</div>
+                {% endif %}
+            </div>
+
+            <div class="form-group">
+                <label class="form-label" for="confirm_phrase">
+                    Type <strong>DELETE MY ACCOUNT</strong> to confirm:
+                </label>
+                {{ form.confirm_phrase(class="form-control", placeholder="DELETE MY ACCOUNT", autocomplete="off", style="padding-left: 0.85rem;") }}
+                {% if form.confirm_phrase.errors %}
+                    <div class="form-error">{{ form.confirm_phrase.errors[0] }}</div>
+                {% endif %}
+                <div class="form-hint">Confirmation is case-sensitive and must match exactly.</div>
+            </div>
+
+            <button type="submit" class="btn-delete">
+                Permanently Delete Account
+            </button>
+        </form>
+
+        <div class="delete-footer">
+            <p>Changed your mind? <a href="{{ url_for('auth.account') }}">Return to Account Settings</a></p>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+
+{% block title %}Sign In — DocuSense-AI (PDF Analyzer){% endblock %}
+
+{% block content %}
+<div class="auth-backdrop" aria-hidden="true">
+    <div class="auth-grid-overlay"></div>
+    <div class="auth-orb auth-orb-1"></div>
+    <div class="auth-orb auth-orb-2"></div>
+</div>
+
+<section class="auth-stage" aria-label="Sign In">
+    <div class="auth-simple-card">
+        <div class="auth-brand-row auth-stagger auth-stagger-1">
+            <div class="auth-brand-mark" aria-hidden="true">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <path d="M9 15h6"></path>
+                    <path d="M9 11h6"></path>
+                </svg>
+            </div>
+        </div>
+
+        <div class="auth-header auth-header-centered auth-stagger auth-stagger-2">
+            <h1>Welcome Back</h1>
+            <p>Sign in to your DocuSense-AI account</p>
+        </div>
+
+        <form method="POST" action="{{ url_for('auth.login', next=next) }}" class="auth-form" novalidate>
+            {{ form.hidden_tag() }}
+            {% if next %}
+            <input type="hidden" name="next" value="{{ next }}">
+            {% endif %}
+
+            <div class="form-group auth-stagger auth-stagger-3">
+                <label for="email" class="form-label">{{ form.email.label.text }}</label>
+                <div class="input-with-icon">
+                    <span class="input-icon-prefix" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                            <polyline points="22,6 12,13 2,6"></polyline>
+                        </svg>
+                    </span>
+                    {{ form.email(class="form-control", id="email", placeholder="you@example.com", autocomplete="email", autofocus=true) }}
+                </div>
+                {% if form.email.errors %}
+                    <div class="form-error">{{ form.email.errors[0] }}</div>
+                {% endif %}
+            </div>
+
+            <div class="form-group auth-stagger auth-stagger-4">
+                <div class="auth-password-row">
+                    <label for="password" class="form-label">{{ form.password.label.text }}</label>
+                    <a href="{{ url_for('auth.forgot_password') }}" class="auth-inline-link">Forgot password?</a>
+                </div>
+                <div class="input-with-icon">
+                    <span class="input-icon-prefix" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                        </svg>
+                    </span>
+                    {{ form.password(class="form-control form-control-password", id="password", placeholder="Enter your password", autocomplete="current-password") }}
+                    <button type="button" class="btn-toggle-password" data-target="password" aria-label="Show password">
+                        <svg class="icon-eye-show" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                            <circle cx="12" cy="12" r="3"></circle>
+                        </svg>
+                        <svg class="icon-eye-hide" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;" aria-hidden="true">
+                            <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                            <line x1="1" y1="1" x2="23" y2="23"></line>
+                        </svg>
+                    </button>
+                </div>
+                {% if form.password.errors %}
+                    <div class="form-error">{{ form.password.errors[0] }}</div>
+                {% endif %}
+            </div>
+
+            <div class="form-check auth-stagger auth-stagger-5">
+                {{ form.remember_me(class="form-check-input", id="remember_me") }}
+                <label for="remember_me" class="form-check-label">{{ form.remember_me.label.text }}</label>
+            </div>
+
+            <div class="auth-stagger auth-stagger-6">
+                <button type="submit" id="submit" name="submit" class="btn-submit" data-loading-text="Signing in...">
+                    <span class="btn-submit-spinner" aria-hidden="true"></span>
+                    <span class="btn-submit-text">Sign In</span>
+                </button>
+            </div>
+        </form>
+
+        <div class="auth-footer auth-stagger auth-stagger-7">
+            Don't have an account? <a href="{{ url_for('auth.signup') }}">Sign Up</a>
+        </div>
+    </div>
+
+    <div class="auth-meta-note auth-stagger auth-stagger-8">
+        <span class="auth-status-dot" aria-hidden="true"></span>
+        <span>Private, encrypted document workspace</span>
+    </div>
+</section>
+{% endblock %}

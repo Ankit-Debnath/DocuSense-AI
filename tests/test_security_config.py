@@ -106,7 +106,7 @@ class SecurityConfigTestCase(unittest.TestCase):
         app = create_app(DevConfig)
         self.assertEqual(app.config["SECRET_KEY"], DEV_SECRET_KEY)
         client = app.test_client()
-        res = client.get("/")
+        res = client.get("/", follow_redirects=True)
         self.assertEqual(res.status_code, 200)
 
     def test_secret_values_never_leaked_in_error_messages(self):
@@ -178,8 +178,12 @@ class SaveKeySecurityTestCase(unittest.TestCase):
             shutil.rmtree(self.test_dir)
 
     def get_csrf_token(self, client):
-        res = client.get("/")
-        m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
+        res = client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = client.get("/", follow_redirects=True)
+        m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', res.data.decode("utf-8")) or re.search(r'name="csrf_token"[^>]*value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 
     def test_unauthenticated_request_cannot_modify_env_in_production(self):
@@ -252,13 +256,38 @@ class SaveKeySecurityTestCase(unittest.TestCase):
 
     def test_failed_save_returns_safe_error_response_in_dev(self):
         """In development, a failed filesystem write must return a safe error message."""
+        from database.db import init_db
+        from database.models import create_user
+
+        db_path = os.path.join(self.test_instance_dir, "test.db")
+
         class DevTestConfig(DevelopmentConfig):
             TESTING = True
             UPLOAD_FOLDER = self.test_upload_dir
             INSTANCE_FOLDER = self.test_instance_dir
+            DATABASE_PATH = db_path
 
         app = create_app(DevTestConfig)
+        with app.app_context():
+            init_db(db_path)
+            create_user(
+                "admin_save@example.com",
+                "Password1234!",
+                is_verified=True,
+                is_admin=True,
+                db_path=db_path,
+            )
+
         client = app.test_client()
+        login_csrf = self.get_csrf_token(client)
+        client.post(
+            "/login",
+            data={
+                "email": "admin_save@example.com",
+                "password": "Password1234!",
+                "csrf_token": login_csrf,
+            },
+        )
         csrf_token = self.get_csrf_token(client)
 
         with patch("routes.pdf_routes.save_api_key", return_value=False):

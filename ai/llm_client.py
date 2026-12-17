@@ -17,8 +17,8 @@ try:
 except ImportError:
     genai = None  # Handled gracefully if SDK is still installing
 
-# Default model offering lowest latency (~3s) for document summarization & QA
-DEFAULT_FAST_MODEL = "gemini-flash-lite-latest"
+# Default model offering lowest latency (~1-3s) for document summarization & QA
+DEFAULT_FAST_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_TIMEOUT_SECONDS = 30
 
@@ -35,126 +35,145 @@ def _is_valid_key_value(val: Optional[str]) -> bool:
     return True
 
 
+def _get_from_env_file(key: str) -> Optional[str]:
+    """
+    Reads a single setting from the project's local .env file as a development fallback.
+    Only called when the setting is not present in current_app.config or os.environ.
+    Does not mutate os.environ.
+    """
+    env_path = os.path.join(os.path.abspath(os.path.dirname(os.path.dirname(__file__))), ".env")
+    if not os.path.exists(env_path) or not os.path.isfile(env_path):
+        return None
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped.startswith(f"{key}="):
+                    _, _, val = stripped.partition("=")
+                    clean = val.strip().strip("'\"")
+                    if clean:
+                        return clean
+    except Exception:
+        pass
+    return None
+
+
 def get_api_key() -> Optional[str]:
     """
-    Retrieves the Gemini API key primarily from the local .env file,
-    falling back to active environment or Flask config.
-    Dynamically checks .env so manual edits take effect immediately without server restart.
+    Retrieves the Gemini API key following strict configuration precedence:
+    1. Flask current_app.config["GEMINI_API_KEY"]
+    2. os.environ["GEMINI_API_KEY"]
+    3. .env file fallback (development only)
+    4. None (if unset or placeholder)
     """
-    # 1. Inspect .env file on disk first as the primary source of truth
-    env_path = os.path.join(os.path.abspath(os.path.dirname(os.path.dirname(__file__))), ".env")
-    if os.path.exists(env_path):
-        try:
-            with open(env_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    stripped = line.strip()
-                    if stripped.startswith("GEMINI_API_KEY="):
-                        _, _, val = stripped.partition("=")
-                        val = val.strip().strip("'\"")
-                        if _is_valid_key_value(val):
-                            os.environ["GEMINI_API_KEY"] = val
-                            return val
-        except Exception:
-            pass
+    # 1. Check Flask current_app config
+    try:
+        if current_app:
+            key = current_app.config.get("GEMINI_API_KEY")
+            if _is_valid_key_value(key):
+                return str(key).strip().strip("'\"")
+    except (RuntimeError, AttributeError):
+        pass
 
     # 2. Check active os.environ
     key = os.environ.get("GEMINI_API_KEY")
     if _is_valid_key_value(key):
         return key.strip().strip("'\"")
 
-    # 3. Check Flask current_app config
-    try:
-        if current_app:
-            key = current_app.config.get("GEMINI_API_KEY")
-            if _is_valid_key_value(key):
-                return key.strip().strip("'\"")
-    except RuntimeError:
-        pass
+    # 3. Check .env file fallback
+    key = _get_from_env_file("GEMINI_API_KEY")
+    if _is_valid_key_value(key):
+        return key.strip().strip("'\"")
 
     return None
 
 
 def get_model_name() -> str:
     """
-    Retrieves the configured Gemini model name with fallback to DEFAULT_FAST_MODEL.
+    Retrieves the configured Gemini model name following strict configuration precedence:
+    1. Flask current_app.config["GEMINI_MODEL"]
+    2. os.environ["GEMINI_MODEL"]
+    3. .env file fallback
+    4. DEFAULT_FAST_MODEL ("gemini-3.5-flash-lite")
     """
-    env_path = os.path.join(os.path.abspath(os.path.dirname(os.path.dirname(__file__))), ".env")
-    if os.path.exists(env_path):
-        try:
-            with open(env_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    stripped = line.strip()
-                    if stripped.startswith("GEMINI_MODEL="):
-                        _, _, val = stripped.partition("=")
-                        val = val.strip().strip("'\"")
-                        if val:
-                            return val
-        except Exception:
-            pass
-
-    model = os.environ.get("GEMINI_MODEL")
-    if model and model.strip():
-        return model.strip()
-
+    # 1. Check Flask current_app config
     try:
         if current_app:
             model = current_app.config.get("GEMINI_MODEL")
-            if model and model.strip():
-                return model.strip()
-    except RuntimeError:
+            if model and str(model).strip():
+                return str(model).strip().strip("'\"")
+    except (RuntimeError, AttributeError):
         pass
+
+    # 2. Check active os.environ
+    model = os.environ.get("GEMINI_MODEL")
+    if model and model.strip():
+        return model.strip().strip("'\"")
+
+    # 3. Check .env file fallback
+    model = _get_from_env_file("GEMINI_MODEL")
+    if model and model.strip():
+        return model.strip().strip("'\"")
 
     return DEFAULT_FAST_MODEL
 
 
 def get_embedding_model_name() -> str:
     """
-    Retrieves the configured Gemini embedding model name with fallback to DEFAULT_EMBEDDING_MODEL.
+    Retrieves the configured Gemini embedding model name following strict configuration precedence:
+    1. Flask current_app.config["EMBEDDING_MODEL"]
+    2. os.environ["EMBEDDING_MODEL"]
+    3. .env file fallback
+    4. DEFAULT_EMBEDDING_MODEL ("gemini-embedding-001")
     """
-    env_path = os.path.join(os.path.abspath(os.path.dirname(os.path.dirname(__file__))), ".env")
-    if os.path.exists(env_path):
-        try:
-            with open(env_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    stripped = line.strip()
-                    if stripped.startswith("EMBEDDING_MODEL="):
-                        _, _, val = stripped.partition("=")
-                        val = val.strip().strip("'\"")
-                        if val:
-                            return val
-        except Exception:
-            pass
-
-    model = os.environ.get("EMBEDDING_MODEL")
-    if model and model.strip():
-        return model.strip()
-
+    # 1. Check Flask current_app config
     try:
         if current_app:
             model = current_app.config.get("EMBEDDING_MODEL")
-            if model and model.strip():
-                return model.strip()
-    except RuntimeError:
+            if model and str(model).strip():
+                return str(model).strip().strip("'\"")
+    except (RuntimeError, AttributeError):
         pass
+
+    # 2. Check active os.environ
+    model = os.environ.get("EMBEDDING_MODEL")
+    if model and model.strip():
+        return model.strip().strip("'\"")
+
+    # 3. Check .env file fallback
+    model = _get_from_env_file("EMBEDDING_MODEL")
+    if model and model.strip():
+        return model.strip().strip("'\"")
 
     return DEFAULT_EMBEDDING_MODEL
 
 
 def get_timeout_seconds() -> int:
     """
-    Retrieves the configured client timeout in seconds.
+    Retrieves the configured client timeout in seconds following strict configuration precedence:
+    1. Flask current_app.config["GEMINI_TIMEOUT_SECONDS"]
+    2. os.environ["GEMINI_TIMEOUT_SECONDS"]
+    3. .env file fallback
+    4. DEFAULT_TIMEOUT_SECONDS (30)
     """
+    # 1. Check Flask current_app config
+    try:
+        if current_app:
+            val = current_app.config.get("GEMINI_TIMEOUT_SECONDS")
+            if val is not None and str(val).strip().isdigit():
+                return int(str(val).strip())
+    except (RuntimeError, AttributeError):
+        pass
+
+    # 2. Check active os.environ
     val = os.environ.get("GEMINI_TIMEOUT_SECONDS")
     if val and val.strip().isdigit():
         return int(val.strip())
 
-    try:
-        if current_app:
-            val = current_app.config.get("GEMINI_TIMEOUT_SECONDS")
-            if val is not None:
-                return int(val)
-    except RuntimeError:
-        pass
+    # 3. Check .env file fallback
+    val = _get_from_env_file("GEMINI_TIMEOUT_SECONDS")
+    if val and val.strip().isdigit():
+        return int(val.strip())
 
     return DEFAULT_TIMEOUT_SECONDS
 

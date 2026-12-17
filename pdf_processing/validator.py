@@ -46,11 +46,12 @@ def validate_pdf_file(file_storage, allowed_extensions: set) -> tuple[bool, str]
 def generate_safe_filename(original_filename: str) -> str:
     """
     Sanitizes the original filename to prevent directory traversal attacks
-    and prepends a unique short UUID to prevent filename collisions.
+    and prepends a unique full 128-bit UUID4 hexadecimal string to eliminate
+    filename collisions across high-volume document uploads.
     """
     clean_name = secure_filename(original_filename)
     if not clean_name:
         clean_name = "document.pdf"
 
-    unique_prefix = uuid.uuid4().hex[:8]
+    unique_prefix = uuid.uuid4().hex
     return f"{unique_prefix}_{clean_name}"

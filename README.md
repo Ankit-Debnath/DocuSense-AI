@@ -48,11 +48,15 @@ Reading and extracting actionable intelligence from dense, multi-page PDF docume
   - Renders mathematical notation ($$Display Math$$ and $Inline Math$) via KaTeX.
   - Clean collapsible accordions for page-by-page content and grounded evidence cards.
 - **Robust Security & Defense-in-Depth:**
+  - **Application-Level Rate Limiting:** Multi-worker sliding-window rate limiting backed by SQLite (`services/rate_limiter.py`), protecting login, signup, password reset, uploads, summarization, and grounded Q&A against brute force and resource exhaustion. Returns standard HTTP 429 with `Retry-After` headers.
   - **CSRF Protection:** Initialized globally via `Flask-WTF` on all state-changing endpoints.
   - **Open Redirect Defense:** Centralized `is_safe_redirect_url()` validator blocks protocol-relative (`//evil.com`) and backslash tricks.
   - **Path Traversal Defense:** Canonical path and `os.path.commonpath` verification prevents unauthorized disk file access.
   - **Fail-Closed HTML Sanitization:** DOMPurify sanitizes Markdown output; fails closed to escaped plain text if sanitizer is unavailable.
   - **Local Vendor Bundling:** Marked.js, DOMPurify, and KaTeX are bundled locally under `static/vendor/` with zero external CDN dependencies.
+- **Zero-Friction Portfolio Demo Mode:**
+  - **1-Click Sample Brief:** Pre-indexes a curated technical brief (*Foundations of Deep Learning*) allowing technical recruiters to immediately evaluate summarization, page walkthroughs, and grounded Q&A citations in < 2 seconds without requiring local document uploads.
+  - **Transparent Ephemeral Notice:** Prominent UI banner informs visitors that demo data is container-scoped under Render Free tier.
 
 ---
 
@@ -231,28 +235,50 @@ For local development, testing, and debugging, run the built-in Flask developmen
 ```powershell
 python app.py
 ```
-Open `http://127.0.0.1:5000` in your web browser.
+By default, the server binds to local loopback `http://127.0.0.1:5000` to prevent unintended local-network exposure.
+If explicit network interface binding is needed during local development, supply the `HOST` environment variable:
+```powershell
+HOST=0.0.0.0 python app.py
+```
 
 > **Warning:** The Flask development server is single-threaded and not designed for production workloads or hostile network exposure. Never use `python app.py` for production deployments.
 
 ---
 
-### 8.2 Production Serving with Waitress (Recommended)
-For production deployments on Windows or Linux, serve the application using **Waitress** (a pure-Python, multithreaded, production-grade WSGI server pinned in `requirements.txt`):
+### 8.2 Production WSGI Entry Point (`wsgi.py`)
+
+The application provides a dedicated production WSGI entry point in [`wsgi.py`](wsgi.py), which automatically initializes the application factory in production mode (`ENVIRONMENT=production`):
+
+```python
+from app import create_app
+app = create_app()
+```
+
+#### A. Linux Production Deployments with Gunicorn (Recommended)
+For Linux VPS, container, or VM deployments, use **Gunicorn** configured via the included [`gunicorn.conf.py`](gunicorn.conf.py):
+
+```bash
+gunicorn -c gunicorn.conf.py wsgi:app
+```
+
+Key features of [`gunicorn.conf.py`](gunicorn.conf.py):
+- **Worker Concurrency (`worker_class = "gthread"`, `threads = 4`):** Combines process isolation with multithreading for efficient asynchronous I/O and embedding batching.
+- **SQLite Concurrency Safety (`preload_app = False`):** **Crucial.** Master process preloading is disabled so worker processes never share open SQLite file handles or WAL lock descriptors across `fork()`. Each worker initializes its own connection pool safely.
+- **Worker Timeouts (`timeout = 120`, `graceful_timeout = 30`):** Heavy multi-page PDF text extraction, high-dimensional vector embeddings, and LLM synthesis operations require extended execution headroom; the 120-second timeout prevents Gunicorn from prematurely terminating active worker requests.
+- **Memory Recycling (`max_requests = 1000`, `max_requests_jitter = 50`):** Periodically recycles workers with randomized jitter to reclaim memory from PyPDF and large document buffers without service interruption.
+
+*(To install Gunicorn on Linux hosts: `pip install gunicorn`)*
+
+#### B. Windows & Cross-Platform Production Deployments with Waitress
+Because Gunicorn relies on POSIX system calls and does not run natively on Windows, use **Waitress** (a pure-Python, multithreaded production WSGI server pinned in [`requirements.txt`](requirements.txt)):
 
 ```powershell
-waitress-serve --listen=127.0.0.1:8000 app:app
+waitress-serve --listen=127.0.0.1:8000 wsgi:app
 ```
-*(Alternatively, run as a module: `python -m waitress --listen=127.0.0.1:8000 app:app`)*
+*(Alternatively, run as a module: `python -m waitress --listen=127.0.0.1:8000 wsgi:app`)*
 
-- **WSGI Callable (`app:app`):** References the `app` instance exported directly by [`app.py`](app.py).
-- **Loopback Binding (`127.0.0.1:8000`):** Recommended when running behind a local reverse proxy (Nginx, Caddy, or IIS). The application is protected from direct untrusted access.
-- **Network Interface Binding (`0.0.0.0:8000`):** Binds to all network interfaces. Only use this if the host is protected by an external firewall or cloud network security group, as direct exposure lacks TLS encryption unless terminated upstream.
-
-> **Note on Gunicorn:** Gunicorn is **not** included in the project's default `requirements.txt` because it relies on POSIX system calls and does not run natively on Windows. If deploying strictly to Linux and you prefer Gunicorn, install it separately into your virtual environment (`pip install gunicorn`) and run:
-> ```bash
-> gunicorn -w 4 -b 127.0.0.1:8000 app:app
-> ```
+- **WSGI Callable (`wsgi:app`):** References the production app instance in `wsgi.py`.
+- **Loopback Binding (`127.0.0.1:8000`):** Binds to local loopback behind a reverse proxy (Nginx, Caddy, or IIS).
 
 ---
 
@@ -280,11 +306,12 @@ python3 -m pip install -r requirements.txt
 ```
 
 #### Step 4: Configure Production Environment Variables
-Set production environment variables in your deployment environment (or via a protected `.env` file):
+Set production environment variables in your deployment environment (or via a protected `.env` file with `chmod 600`):
 ```env
 # Mode and Security
+ENVIRONMENT=production
 FLASK_ENV=production
-SECRET_KEY=replace-with-a-new-random-secret
+SECRET_KEY=replace-with-a-cryptographically-secure-random-32-byte-secret
 SESSION_COOKIE_SECURE=true
 
 # Reverse Proxy Integration
@@ -296,13 +323,34 @@ ENABLE_HSTS=true
 UPLOAD_FOLDER=/var/data/uploads
 DATABASE_PATH=/var/data/pdf_analyzer.db
 
-# API Credentials
+# Transactional Email Service (Mandatory in production for password recovery)
+MAIL_BACKEND=smtp
+MAIL_SERVER=smtp.sendgrid.net
+MAIL_PORT=587
+MAIL_USE_TLS=true
+MAIL_USERNAME=apikey
+MAIL_PASSWORD=your_production_smtp_api_key
+MAIL_DEFAULT_SENDER=DocuSense AI <no-reply@docusense.example.com>
+PUBLIC_BASE_URL=https://docusense.example.com
+PASSWORD_RESET_MAX_AGE=3600
+
+# Google GenAI API Credentials & Models
 GEMINI_API_KEY=your_production_gemini_api_key
+GEMINI_MODEL=gemini-flash-lite-latest
+EMBEDDING_MODEL=gemini-embedding-001
 ```
 
+> **Security Note:** In production mode (`ENVIRONMENT=production` or `FLASK_ENV=production`), `create_app()` automatically loads `ProductionConfig`, enforcing `DEBUG=False`, verifying that `SECRET_KEY` is non-default and at least 16 characters long, validating that SMTP credentials are configured if `MAIL_BACKEND=smtp`, and strictly locking session and remember-me cookies with `Secure`, `HttpOnly`, and `SameSite=Lax`.
+
 #### Step 5: Configure Reverse Proxy (e.g. Nginx)
-Place the application behind a reverse proxy to terminate TLS (HTTPS), buffer slow clients, and enforce rate limits:
+Place the application behind a reverse proxy to terminate TLS (HTTPS), buffer slow clients, and enforce IP-based rate limiting on sensitive authentication endpoints:
+
 ```nginx
+# Rate limiting zone for password recovery requests (5 requests per minute per client IP)
+# 10 MB zone stores ~160,000 unique IP states in memory
+limit_req_zone $binary_remote_addr zone=reset_limit:10m rate=5r/m;
+limit_req_status 429;
+
 server {
     listen 443 ssl http2;
     server_name docusense.example.com;
@@ -312,6 +360,20 @@ server {
 
     client_max_body_size 10M;
 
+    # Strict per-client IP rate limiting on password reset endpoint to prevent email floods
+    # Returns HTTP 429 Too Many Requests when the limit is exceeded
+    location = /reset-password {
+        limit_req zone=reset_limit burst=3 nodelay;
+
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+    }
+
+    # Standard application routing
     location / {
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $host;
@@ -323,39 +385,210 @@ server {
 }
 ```
 
+- **Client IP Resolution & ProxyFix Integration:** Nginx uses `$binary_remote_addr` for the rate-limiting key, tracking true client IP addresses directly at the network boundary. Setting `USE_PROXY_FIX=true` and `PROXY_COUNT=1` in your environment ensures Flask parses `X-Forwarded-For` and `X-Forwarded-Proto` securely.
+- **HTTP 429 Handling:** When a client exceeds 5 requests/minute (with a burst buffer of 3 requests), Nginx immediately returns `429 Too Many Requests` without dispatching requests to the WSGI application workers, shielding upstream SMTP services and eliminating process-local rate-limiter desynchronization across multi-worker Gunicorn processes without introducing Redis.
+- **Network Isolation:** The Flask/Gunicorn application binds only to loopback (`127.0.0.1:8000`), ensuring all external traffic passes through Nginx TLS termination and rate limiters.
+
 #### Step 6: Configure Storage Permissions & Persistence
 - Ensure persistent storage directories exist and are owned by the application service account:
   ```bash
-  mkdir -p /var/data/uploads /var/data
+  mkdir -p /var/data/uploads /var/data/backups
   chmod 700 /var/data/uploads
   ```
-- **Crucial:** In container platforms (Render, Railway, Fly.io), `/var/data` must be mounted as a persistent disk volume. Ephemeral filesystems will wipe stored PDFs, SQLite embeddings, and summary caches upon container redeployment.
+- **Crucial:** In container platforms (Render, Railway, Fly.io, Kubernetes), `/var/data` must be mounted as a persistent disk volume. Ephemeral filesystems will wipe stored PDFs, SQLite embeddings, and summary caches upon container redeployment.
 
 #### Step 7: Start the Production Server
-Start Waitress bound to loopback:
+Start via Gunicorn (Linux):
 ```bash
-waitress-serve --listen=127.0.0.1:8000 app:app
+gunicorn -c gunicorn.conf.py wsgi:app
+```
+Or Waitress (Cross-Platform):
+```bash
+waitress-serve --listen=127.0.0.1:8000 wsgi:app
 ```
 
 ---
 
-### 8.4 SQLite Concurrency, Backup Safety, & Limitations
+### 8.4 Deploying on Render (Free Web Service Guide)
+
+DocuSense-AI is pre-configured for one-click deployment on [Render](https://render.com/) as a Python Web Service.
+
+#### A. Render Service Configuration Settings
+
+In the Render Dashboard (**New +** $\rightarrow$ **Web Service**):
+- **Name:** `docusense-ai` (or your preferred service name)
+- **Environment:** `Python 3`
+- **Region:** Any (e.g., Oregon, Frankfurt, Ohio)
+- **Branch:** `main`
+- **Build Command:**
+  ```bash
+  pip install -r requirements.txt
+  ```
+- **Start Command:**
+  ```bash
+  gunicorn --config gunicorn.conf.py wsgi:app
+  ```
+
+#### B. Required Render Environment Variables
+
+Configure the following environment variables in the Render Dashboard under **Environment**:
+
+| Variable | Recommended Value | Purpose |
+| :--- | :--- | :--- |
+| `ENVIRONMENT` | `production` | Enables `ProductionConfig` and enforces secure cookies |
+| `FLASK_ENV` | `production` | Enforces production mode and disables debug endpoints |
+| `SECRET_KEY` | *(Generate via `python -c "import secrets; print(secrets.token_hex(32))"`)* | Cryptographic session & token signing key ($\ge 16$ chars) |
+| `SESSION_COOKIE_SECURE` | `true` | Enforces HTTPS-only transmission for session cookies |
+| `WEB_CONCURRENCY` | `1` | **Crucial:** Restricts Gunicorn to 1 worker process on Render Free (512 MB RAM) |
+| `GUNICORN_THREADS` | `2` | Configures 2 threads per worker for concurrent I/O |
+| `GEMINI_API_KEY` | `your_actual_google_ai_studio_api_key` | Authenticates Google GenAI API calls |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Default summarization and Q&A inference model |
+| `EMBEDDING_MODEL` | `gemini-embedding-001` | Semantic text embedding model for RAG vector index |
+| `PUBLIC_BASE_URL` | `https://<your-service-name>.onrender.com` | Base URL used to construct absolute password reset links |
+| `USE_PROXY_FIX` | `true` | Enables ProxyFix to trust Render's upstream edge proxy headers |
+| `PROXY_COUNT` | `1` | Number of upstream trusted reverse proxies (1 for Render) |
+| `ENABLE_HSTS` | `true` | Emits HTTP Strict Transport Security over Render HTTPS |
+| `MAIL_BACKEND` | `console` (Render Free) or `smtp` (Paid VPS) | Email delivery backend. **CRITICAL:** Use `console` on Render Free because Render Free drops outbound traffic on SMTP ports 25, 465, and 587. |
+| `PUBLIC_BASE_URL` | `https://<your-service-name>.onrender.com` | Base URL used to construct absolute password reset links |
+| `USE_PROXY_FIX` | `true` | Enables ProxyFix to trust Render's upstream edge proxy headers |
+| `PROXY_COUNT` | `1` | Number of upstream trusted reverse proxies (1 for Render) |
+| `ENABLE_HSTS` | `true` | Emits HTTP Strict Transport Security over Render HTTPS |
+| `RATELIMIT_ENABLED` | `true` | Master toggle for application-level multi-worker sliding window rate limiting |
+| `RATELIMIT_LOGIN` | `10,60` | Login attempt threshold (10 per 60s per IP) |
+| `RATELIMIT_SIGNUP` | `5,3600` | Account registration threshold (5 per hour per IP) |
+| `RATELIMIT_FORGOT_PASSWORD` | `5,3600` | Password recovery threshold (5 per hour per IP) |
+| `RATELIMIT_UPLOAD` | `15,600` | Document upload threshold (15 per 10m per user/IP) |
+| `RATELIMIT_SUMMARIZE` | `15,600` | Executive summarization threshold (15 per 10m per user/IP) |
+| `RATELIMIT_ASK` | `30,600` | Grounded Q&A threshold (30 per 10m per user/IP) |
+| `RATELIMIT_EXPLAIN` | `30,600` | Page walkthrough threshold (30 per 10m per user/IP) |
+
+#### C. Render Free Tier Architecture & Operational Limitations
+
+When deploying DocuSense-AI on Render's Free tier, be aware of the following platform constraints:
+
+1. **Ephemeral Filesystem (SQLite & PDF Upload Persistence):**
+   - **Constraint:** Render Free Web Services use an ephemeral filesystem. Every container restart, code redeployment, or idle spin-down completely resets the container disk to its initial deployment state.
+   - **Impact on DocuSense-AI:** SQLite database tables (`instance/pdf_analyzer.db`), user accounts, document metadata, cached summaries, and uploaded physical PDF files (`uploads/`) will be erased whenever the instance spins down or restarts.
+   - **Demo-Safe Solution:** DocuSense-AI includes a pre-seeded, curated 3-page demonstration document (*Foundations of Deep Learning* in `sample_documents/`) and an instant "1-Click Demo" option. Recruiters can immediately evaluate executive summaries, page walkthroughs, and grounded Q&A with verified citations in < 2s without having to upload a file or risk losing data across idle periods.
+   - **Production Persistence Options:** For persistent production data, upgrade to a paid Render plan (Starter tier or above) and attach a persistent **Render Disk** mounted at `/var/data` (setting `UPLOAD_FOLDER=/var/data/uploads` and `DATABASE_PATH=/var/data/pdf_analyzer.db`). Alternatively, connect managed cloud PostgreSQL (e.g. Neon, Supabase, or AWS RDS) and S3-compatible object storage (e.g. Cloudflare R2 or AWS S3).
+2. **Inactivity Spin-Down (Cold Starts):**
+   - **Constraint:** Render Free services automatically spin down (sleep) after 15 minutes of inactivity.
+   - **Impact:** The first incoming HTTP request after an idle period will experience a **cold start delay of 30–60 seconds** while Render provisions the container and initializes Gunicorn. Subsequent requests will respond with standard low latency (< 100 ms).
+3. **Outbound SMTP Port Egress Blocking (Ports 25, 465, and 587):**
+   - **Constraint:** Render Free Web Services drop all outbound network traffic on standard SMTP ports **25, 465, and 587** to prevent email abuse and spam.
+   - **Impact:** Direct socket-level SMTP connections (`smtplib.SMTP` and `smtplib.SMTP_SSL`) will hang for 15 seconds (`MAIL_TIMEOUT_SECONDS`) and abort with network timeouts on Render Free.
+   - **Requirement:** For zero-cost Render Free deployment, set **`MAIL_BACKEND=console`** in the Render Dashboard. This satisfies production configuration checks and safely logs password reset URLs to the Render service logs without crashing. For live transactional email delivery on Render Free, an external transactional email provider operating over standard **HTTPS REST APIs on port 443** (such as Resend, SendGrid Web API, or Mailgun REST API) is required.
+4. **Memory Constraint (512 MB RAM Ceiling):**
+   - **Constraint:** Render Free tier allocates 512 MB of RAM. Heavy multi-page PDF parsing and PyPDF memory buffers can exceed this ceiling if multiple Gunicorn worker processes run simultaneously.
+   - **Requirement:** Keep `WEB_CONCURRENCY=1` and `GUNICORN_THREADS=2` in environment variables. [`gunicorn.conf.py`](gunicorn.conf.py) automatically detects `RENDER=true` and enforces these safe concurrency defaults to prevent Out-Of-Memory (OOM) crashes. Application-level rate limiting (`RATELIMIT_*`) protects the 512 MB ceiling against concurrent upload floods.
+
+---
+
+### 8.5 Durable File Deletion Maintenance (CLI Command & Scheduling)
+
+When users delete documents or permanently delete their user accounts, physical PDF files on disk are unlinked via a durable transactional outbox pattern (`pending_file_deletions` table) to prevent orphaned files during file locks or worker crashes.
+
+To reliably drain and retry pending deletions in the background, run the built-in Flask CLI maintenance command:
+```bash
+flask cleanup-deletions --batch-size 50 --max-retries 10
+```
+
+- **Batch Size (`--batch-size`):** Bounded batch limit (default 50) prevents blocking maintenance windows.
+- **Max Retries (`--max-retries`):** After 10 failed unlinking attempts, the job is transitioned to `status = 'failed'` with the exact OS error recorded, preventing infinite loops.
+- **Concurrency Safety:** Uses atomic SQLite status leasing (`status = 'processing'`) with a 300-second lease expiration; multiple concurrent maintenance workers can run safely without processing duplicate files.
+- **No Automatic Startup Hooks:** Deletion cleanup is intentionally not executed during web application factory startup, ensuring container and process restarts remain fast and deterministic.
+
+#### Production Scheduling Options (Non-Overlapping Execution)
+
+##### Option A: Linux systemd Timer (Recommended)
+systemd timers provide robust scheduling, automatic logging, persistent storage environment provisioning, and native non-overlapping execution (`Type=oneshot`):
+
+1. Create the systemd service file `/etc/systemd/system/docusense-cleanup.service`:
+   ```ini
+   [Unit]
+   Description=DocuSense-AI Durable PDF Deletion Outbox Cleanup
+   After=network.target
+
+   [Service]
+   Type=oneshot
+   User=docusense
+   Group=docusense
+   WorkingDirectory=/var/www/docusense
+   Environment=FLASK_APP=app.py
+   Environment=ENVIRONMENT=production
+   Environment=UPLOAD_FOLDER=/var/data/uploads
+   Environment=DATABASE_PATH=/var/data/pdf_analyzer.db
+   ExecStart=/var/www/docusense/venv/bin/flask cleanup-deletions --batch-size 50 --max-retries 10
+   StandardOutput=append:/var/log/docusense/cleanup.log
+   StandardError=append:/var/log/docusense/cleanup.log
+   ```
+
+2. Create the systemd timer file `/etc/systemd/system/docusense-cleanup.timer`:
+   ```ini
+   [Unit]
+   Description=Runs DocuSense-AI Deletion Outbox Cleanup every 15 minutes
+
+   [Timer]
+   OnBootSec=5min
+   OnUnitActiveSec=15min
+   AccuracySec=1min
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+3. Enable and activate the timer:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now docusense-cleanup.timer
+   ```
+
+##### Option B: Linux Cron with File Locking (`flock`)
+If using traditional `cron`, wrap the command with `/usr/bin/flock` to guarantee non-overlapping executions:
+
+```bash
+# /etc/cron.d/docusense-cleanup
+*/15 * * * * docusense /usr/bin/flock -n /var/lock/docusense-cleanup.lock -c "cd /var/www/docusense && FLASK_APP=app.py ENVIRONMENT=production UPLOAD_FOLDER=/var/data/uploads DATABASE_PATH=/var/data/pdf_analyzer.db ./venv/bin/flask cleanup-deletions --batch-size 50 --max-retries 10 >> /var/log/docusense/cleanup.log 2>&1"
+```
+
+- **Non-Overlapping Guarantee (`flock -n`):** If a previous cleanup execution is still active, the lock file prevents a second cleanup instance from spawning concurrently.
+- **Logging & Visibility:** Outputs are appended to `/var/log/docusense/cleanup.log` with detailed counts (`attempted`, `cleaned`, `failed`, `skipped_referenced`).
+
+---
+
+### 8.6 SQLite Persistence, Concurrency & Online Backup
 
 - **Single-Machine Architecture:**
   The application utilizes SQLite in Write-Ahead Logging (`WAL`) mode with a 15-second busy timeout. This architecture delivers high-concurrency reading and writing on a **single machine** or single container instance with local disk access.
 - **Multi-Node Limitation:**
   Do **not** attempt to run multiple concurrent application worker instances sharing an SQLite database file over networked filesystems (NFS, SMB/CIFS, AWS EFS). Network filesystem locks are unreliable and will cause database corruption or lock errors under SQLite WAL mode.
-- **Deployment Status:**
-  The application has not been deployed to a distributed multi-node cluster or subjected to high-throughput load testing. Single-instance production deployments with local persistent storage are the intended operational boundary.
 - **Online Backup Procedure:**
   In WAL mode, writes are staged in `pdf_analyzer.db-wal`. Do not copy `pdf_analyzer.db` alone while the server is active. Instead, use SQLite's safe online backup API or CLI:
   ```bash
+  # Safe point-in-time online backup without locking the database
   sqlite3 /var/data/pdf_analyzer.db ".backup /var/data/backups/backup_$(date +%Y%m%d_%H%M%S).db"
   ```
+  Alternatively, use the SQLite `VACUUM INTO` command:
+  ```bash
+  sqlite3 /var/data/pdf_analyzer.db "VACUUM INTO '/var/data/backups/backup_$(date +%Y%m%d_%H%M%S).db'"
+  ```
+- **Physical Upload Backup:**
+  Synchronize uploaded PDF files with the backup destination:
+  ```bash
+  rsync -avz --delete /var/data/uploads/ /var/data/backups/uploads/
+  ```
+- **Full Disaster Recovery Procedure:**
+  To restore the application state from backup:
+  1. Stop the application server (`systemctl stop docusense` or stop the container).
+  2. Restore the database file: `cp /var/data/backups/backup_YYYYMMDD_HHMMSS.db /var/data/pdf_analyzer.db`.
+  3. Remove any stale WAL artifacts: `rm -f /var/data/pdf_analyzer.db-wal /var/data/pdf_analyzer.db-shm`.
+  4. Restore the upload folder: `rsync -avz /var/data/backups/uploads/ /var/data/uploads/`.
+  5. Restart the application server.
 
 ---
 
-### 8.5 Operational Health Checks & Monitoring
+### 8.7 Operational Health Checks & Monitoring
 Configure platform health probes using the built-in observability endpoints:
 - **Liveness Probe (`GET /healthz`):** Verifies the Flask process is running and responsive. (Probe interval: 10–30s).
 - **Readiness Probe (`GET /ready`):** Verifies the application can execute `SELECT 1;` against the configured SQLite database. (Probe interval: 10–30s).

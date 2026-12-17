@@ -1,47 +1,59 @@
 {% extends "base.html" %}
 
-{% block title %}Document History - PDF Analyzer{% endblock %}
+{% block title %}Document History — DocuSense-AI (PDF Analyzer){% endblock %}
 
 {% block content %}
 <div class="history-container">
     <div class="history-header">
-        <h1>Document History</h1>
-        <p class="subtitle">All successfully processed PDF documents, newest first.</p>
+        <div>
+            <h1>Document History</h1>
+            <p class="subtitle" style="margin-bottom: 0;">All successfully processed PDF documents, newest first.</p>
+        </div>
+        {% if documents %}
+        <div>
+            <input type="text" id="history-search-input" class="history-search-input" placeholder="Search by filename..." aria-label="Search documents by filename">
+        </div>
+        {% endif %}
     </div>
 
     {% if documents %}
     <div class="table-card">
-        <table class="history-table">
+        <table class="history-table" id="history-table">
             <thead>
                 <tr>
-                    <th>#</th>
-                    <th>Original Filename</th>
-                    <th>Upload Time</th>
+                    <th style="width: 50px;">#</th>
+                    <th>Document</th>
+                    <th>Uploaded</th>
                     <th>Pages</th>
                     <th>Characters</th>
                     <th>Status</th>
-                    <th>Action</th>
+                    <th style="text-align: right;">Action</th>
                 </tr>
             </thead>
             <tbody>
                 {% for doc in documents %}
-                <tr>
-                    <td class="col-id">{{ doc.id }}</td>
+                <tr class="history-row" data-filename="{{ doc.original_filename | lower }}">
+                    <td class="col-id" style="font-family: ui-monospace, monospace; color: var(--text-muted); font-size: 0.85rem;">{{ doc.id }}</td>
                     <td class="col-filename">
-                        <span class="file-title">{{ doc.original_filename }}</span>
-                        <span class="stored-name">Stored as: {{ doc.filename }}</span>
+                        <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 0.2rem;">{{ doc.original_filename }}</div>
+                        <div style="font-size: 0.78rem; color: var(--text-muted); font-family: ui-monospace, monospace;">Stored: {{ doc.filename }}</div>
                     </td>
-                    <td class="col-time">{{ doc.upload_time }}</td>
-                    <td class="col-pages">{{ doc.page_count }}</td>
-                    <td class="col-chars">{{ doc.character_count }}</td>
+                    <td class="col-time" style="color: var(--text-secondary); font-size: 0.85rem;">{{ doc.upload_time }}</td>
+                    <td class="col-pages" style="font-weight: 600;">{{ doc.page_count }}</td>
+                    <td class="col-chars" style="color: var(--text-secondary); font-size: 0.85rem;">{{ doc.character_count }}</td>
                     <td class="col-status">
-                        <span class="status-badge status-{{ doc.status }}">{{ doc.status }}</span>
+                        <span class="status-badge status-{{ doc.status }}">&#9679; {{ doc.status }}</span>
                     </td>
-                    <td class="col-action">
+                    <td class="col-action" style="text-align: right;">
                         {% if doc.status == 'processed' %}
-                            <a href="{{ url_for('pdf.view_analysis', doc_id=doc.id) }}" class="btn-subtle btn-view-analysis">View Analysis</a>
+                            <a href="{{ url_for('pdf.view_analysis', doc_id=doc.id) }}" class="btn-subtle btn-view-analysis">
+                                <span>View Analysis</span>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="9 18 15 12 9 6"></polyline>
+                                </svg>
+                            </a>
                         {% else %}
-                            <span class="status-disabled">—</span>
+                            <span class="status-disabled" style="color: var(--text-muted);">Unavailable</span>
                         {% endif %}
                     </td>
                 </tr>
@@ -51,9 +63,17 @@
     </div>
     {% else %}
     <div class="empty-history-card">
-        <p class="empty-icon">&#128196;</p>
+        <div class="empty-icon" aria-hidden="true">
+            <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="16" y1="13" x2="8" y2="13"></line>
+                <line x1="16" y1="17" x2="8" y2="17"></line>
+                <polyline points="10 9 9 9 8 9"></polyline>
+            </svg>
+        </div>
         <h2>No Documents Uploaded Yet</h2>
-        <p class="empty-description">You haven't uploaded any PDF documents yet. Upload your first PDF to see it here.</p>
+        <p class="empty-description" style="max-width: 440px; margin: 0 auto 1.5rem;">You haven't uploaded any PDF documents yet. Upload your first PDF to generate executive summaries and grounded Q&amp;A citations.</p>
         <a href="{{ url_for('pdf.index') }}" class="btn-primary">Upload a PDF</a>
     </div>
     {% endif %}

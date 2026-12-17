@@ -20,7 +20,8 @@ from database.models import (
     save_page_explanation,
     get_page_explanation,
     get_document_page_explanations,
-    delete_page_explanation
+    delete_page_explanation,
+    create_user
 )
 
 
@@ -45,9 +46,18 @@ class DatabaseTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Seed authenticated user
+        self.user_id = create_user("dbtest@example.com", "Password123!", is_verified=True, db_path=self.test_db_path)
+        token = self.get_csrf_token()
+        self.client.post("/login", data={"email": "dbtest@example.com", "password": "Password123!", "csrf_token": token}, follow_redirects=True)
+
     def get_csrf_token(self):
-        """Fetches a valid CSRF token from the application homepage."""
-        res = self.client.get("/")
+        """Fetches a valid CSRF token from the application."""
+        res = self.client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = self.client.get("/", follow_redirects=True)
         m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 

@@ -14,28 +14,52 @@ class TestConfig(Config):
     WTF_CSRF_ENABLED = True
 
 
+from database.models import create_user
+
+
 class PDFUploadTestCase(unittest.TestCase):
     def setUp(self):
-        # Create a temporary directory for test uploads
+        # Create temporary directories for test uploads and database
         self.test_upload_dir = tempfile.mkdtemp()
+        self.test_instance_dir = tempfile.mkdtemp()
+        self.test_db_path = os.path.join(self.test_instance_dir, "test.db")
         
-        # Configure test app to use the temporary upload directory
+        # Configure test app to use the temporary upload directory and database
         class CustomTestConfig(TestConfig):
             UPLOAD_FOLDER = self.test_upload_dir
+            DATABASE_PATH = self.test_db_path
 
         self.app = create_app(CustomTestConfig)
         self.client = self.app.test_client()
+
+        # Create user and authenticate
+        self.user_id = create_user("uploader@example.com", "Password1234!", db_path=self.test_db_path)
+        self.login()
 
     def tearDown(self):
         # Remove temporary test directory and any uploaded files
         if os.path.exists(self.test_upload_dir):
             shutil.rmtree(self.test_upload_dir)
+        if os.path.exists(self.test_instance_dir):
+            shutil.rmtree(self.test_instance_dir)
+
+    def login(self, email="uploader@example.com", password="Password1234!"):
+        token = self.get_csrf_token()
+        return self.client.post("/login", data={
+            "email": email,
+            "password": password,
+            "csrf_token": token
+        }, follow_redirects=True)
 
     def get_csrf_token(self, client=None):
-        """Fetches a valid CSRF token from the application homepage."""
+        """Fetches a valid CSRF token from the application."""
         active_client = client or self.client
-        res = active_client.get("/")
-        m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
+        res = active_client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = active_client.get("/", follow_redirects=True)
+        m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', res.data.decode("utf-8")) or re.search(r'name="csrf_token"[^>]*value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 
     def test_homepage_renders_upload_form(self):

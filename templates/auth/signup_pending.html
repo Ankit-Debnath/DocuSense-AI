@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+
+{% block title %}Verify Your Account — DocuSense-AI (PDF Analyzer){% endblock %}
+
+{% block content %}
+<div class="pending-container">
+    <div class="pending-card">
+        <div class="pending-icon">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                <polyline points="22,6 12,13 2,6"></polyline>
+            </svg>
+        </div>
+        <h1 class="pending-title">Account Created</h1>
+        <p class="pending-description">
+            Your DocuSense-AI account has been created. Email verification is required before you can log in.
+        </p>
+
+        <div style="background-color: var(--color-success-bg); border: 1px solid var(--color-success-border); border-radius: var(--radius-md); padding: 1.25rem; font-size: 0.88rem; color: var(--color-success-text); text-align: left; margin-bottom: 1.75rem; line-height: 1.5;">
+            <strong style="color: var(--color-success-text);">Verification Instructions:</strong>
+            {% if mail_backend == 'console' %}
+                <p style="margin: 0.5rem 0 0 0;">
+                    <strong>Local Development Mode Active:</strong> A secure verification link has been generated directly in your server console / terminal logs. Open that link to activate your account.
+                </p>
+            {% else %}
+                <p style="margin: 0.5rem 0 0 0;">
+                    Please check your email inbox and spam folder for an activation email. Click the verification link to activate your account.
+                </p>
+            {% endif %}
+            <p style="margin: 0.5rem 0 0 0; font-size: 0.8rem; opacity: 0.9;">
+                Verification links expire after 24 hours.
+            </p>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 0.75rem; align-items: center;">
+            <a href="{{ url_for('auth.resend_verification') }}" class="btn-action-primary" style="width: 100%; box-sizing: border-box;">Resend Verification Email</a>
+            <a href="{{ url_for('pdf.index') }}" class="btn-secondary-action" style="width: 100%; box-sizing: border-box; text-align: center;">Return to Homepage</a>
+        </div>
+    </div>
+</div>
+{% endblock %}

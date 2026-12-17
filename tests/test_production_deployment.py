@@ -66,7 +66,7 @@ class ProductionDeploymentTestCase(unittest.TestCase):
         client = app.test_client()
 
         # Send spoofed X-Forwarded-Proto over HTTP
-        res = client.get("/", headers={"X-Forwarded-Proto": "https"})
+        res = client.get("/", headers={"X-Forwarded-Proto": "https"}, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
         # Since proxy support is disabled, request is not recognized as secure,
         # and Strict-Transport-Security must NOT be emitted.
@@ -115,7 +115,7 @@ class ProductionDeploymentTestCase(unittest.TestCase):
         client = app.test_client()
 
         # Request with trusted X-Forwarded-Proto: https
-        res = client.get("/", headers={"X-Forwarded-Proto": "https"})
+        res = client.get("/", headers={"X-Forwarded-Proto": "https"}, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
         self.assertIn("Strict-Transport-Security", res.headers)
         self.assertEqual(
@@ -134,7 +134,7 @@ class ProductionDeploymentTestCase(unittest.TestCase):
         client = app.test_client()
 
         # Request with trusted X-Forwarded-Proto: http
-        res = client.get("/", headers={"X-Forwarded-Proto": "http"})
+        res = client.get("/", headers={"X-Forwarded-Proto": "http"}, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
         self.assertNotIn("Strict-Transport-Security", res.headers)
 
@@ -151,7 +151,7 @@ class ProductionDeploymentTestCase(unittest.TestCase):
         app = create_app(ProxiedConfig)
         client = app.test_client()
 
-        res = client.get("/", headers={"X-Forwarded-Proto": "https"})
+        res = client.get("/", headers={"X-Forwarded-Proto": "https"}, follow_redirects=True)
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.headers.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(res.headers.get("X-Frame-Options"), "DENY")

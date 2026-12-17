@@ -7,12 +7,14 @@ Features SQLite summary caching and structured performance timing logs.
 import hashlib
 import logging
 import os
+import shutil
 import sys
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 from flask import Blueprint, render_template, request, redirect, url_for, flash, current_app, jsonify, session
 from flask_wtf.csrf import generate_csrf
+from flask_login import login_required, current_user
 
 from pdf_processing.validator import validate_pdf_file, generate_safe_filename
 from pdf_processing.extractor import extract_text_from_pdf
@@ -23,6 +25,11 @@ from database.models import (
     get_document_by_id,
     get_document_by_content_hash,
     get_document_by_filename,
+    get_document_for_user,
+    get_document_by_filename_for_user,
+    get_all_documents_for_user,
+    get_document_by_content_hash_and_user,
+    delete_document_for_user,
     save_document_summary,
     get_document_summary,
     delete_document_summary,
@@ -33,6 +40,7 @@ from database.models import (
 )
 from ai.analyzer import summarize_document, answer_pdf_question, explain_page_content
 from ai.llm_client import save_api_key
+from services.rate_limiter import check_rate_limit, rate_limit_response
 
 # Structured route performance logger
 logger = logging.getLogger("pdf_analyzer.routes")
@@ -138,28 +146,208 @@ def _enrich_pages_with_explanations(pages: List[Dict[str, Any]], stored_filename
     return pages
 
 
+def _cleanup_sample_file(file_path: str) -> None:
+    """
+    Safely removes a newly provisioned sample file during failure handling.
+    Catches and logs any filesystem errors so cleanup failures never cause
+    unhandled exceptions or crash the request.
+    """
+    if file_path and os.path.exists(file_path):
+        try:
+            os.remove(file_path)
+        except Exception as cleanup_err:
+            logger.warning(
+                "[SAMPLE ERROR] Failed to clean up sample file '%s': %s",
+                file_path,
+                cleanup_err
+            )
+
+
 @pdf_bp.route("/", methods=["GET"])
 def index():
     """
-    Renders the homepage containing the PDF upload interface.
+    Renders the homepage containing the PDF upload interface for authenticated users.
+    Redirects unauthenticated visitors to the sign-in page.
     """
+    if not current_user.is_authenticated:
+        return redirect(url_for("auth.login"))
     return render_template("index.html")
 
 
+@pdf_bp.route("/load-sample", methods=["POST"])
+@login_required
+def load_sample():
+    """
+    Loads a curated sample document for the authenticated user to enable zero-friction evaluation.
+    Copies the sample PDF from sample_documents/ to uploads/, registers the document in SQLite,
+    extracts pages, and seeds pre-computed summary cache so recruiters can immediately test.
+    """
+    sample_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "sample_documents")
+    sample_filename = "foundations_of_deep_learning.pdf"
+    sample_src_path = os.path.join(sample_dir, sample_filename)
+
+    if not os.path.exists(sample_src_path):
+        flash("Sample document is not available.", "error")
+        return redirect(url_for("pdf.index"))
+
+    upload_folder = current_app.config["UPLOAD_FOLDER"]
+    os.makedirs(upload_folder, exist_ok=True)
+
+    # Compute hash of sample
+    hasher = hashlib.sha256()
+    with open(sample_src_path, "rb") as f:
+        while chunk := f.read(65536):
+            hasher.update(chunk)
+    content_hash = hasher.hexdigest()
+
+    # Check if user already loaded this sample
+    existing_doc = get_document_by_content_hash_and_user(content_hash, current_user.id)
+    if existing_doc:
+        is_safe, existing_path = _validate_stored_filename(existing_doc["filename"], upload_folder)
+        if is_safe and os.path.isfile(existing_path):
+            flash("Sample document loaded from your history.", "info")
+            return redirect(url_for("pdf.view_analysis", doc_id=existing_doc["id"]))
+
+    # Copy to uploads with a safe unique filename
+    safe_filename = generate_safe_filename("Foundations_of_Deep_Learning.pdf")
+    destination_path = os.path.join(upload_folder, safe_filename)
+    try:
+        shutil.copyfile(sample_src_path, destination_path)
+    except OSError as err:
+        logger.error("Failed to copy sample document: %s", err)
+        _cleanup_sample_file(destination_path)
+        flash("Failed to provision sample document.", "error")
+        return redirect(url_for("pdf.index"))
+
+    # Extract text from the copied sample PDF
+    try:
+        extraction_result = extract_text_from_pdf(destination_path)
+    except Exception as exc:
+        logger.error(
+            "[SAMPLE ERROR] Unexpected error extracting text from sample PDF '%s': %s",
+            destination_path,
+            exc
+        )
+        _cleanup_sample_file(destination_path)
+        flash("Failed to parse sample document.", "error")
+        return redirect(url_for("pdf.index"))
+
+    if not isinstance(extraction_result, dict) or not extraction_result.get("success"):
+        logger.warning(
+            "[SAMPLE ERROR] Failed to extract text from sample PDF '%s': %s",
+            destination_path,
+            extraction_result.get("error") if isinstance(extraction_result, dict) else "Extraction unsuccessful"
+        )
+        _cleanup_sample_file(destination_path)
+        flash("Failed to parse sample document.", "error")
+        return redirect(url_for("pdf.index"))
+
+    # Persist document record in SQLite with current_user ownership
+    try:
+        doc_id = insert_document(
+            filename=safe_filename,
+            original_filename="Foundations_of_Deep_Learning.pdf",
+            page_count=extraction_result["total_pages"],
+            character_count=extraction_result["total_characters"],
+            status="processed",
+            content_hash=content_hash,
+            user_id=current_user.id
+        )
+    except Exception as exc:
+        logger.error(
+            "[SAMPLE ERROR] Database insertion failed or raised post-commit for sample document (%s): %s",
+            safe_filename,
+            exc
+        )
+        # Verify whether the record was actually committed despite the exception
+        recovered_doc = None
+        recovery_lookup_succeeded = False
+        try:
+            recovered_doc = get_document_by_filename_for_user(safe_filename, current_user.id)
+            recovery_lookup_succeeded = True
+        except Exception as lookup_exc:
+            logger.error(
+                "[SAMPLE ERROR] Failed to query document state during recovery for '%s': %s",
+                safe_filename,
+                lookup_exc
+            )
+
+        if recovery_lookup_succeeded and recovered_doc:
+            if os.path.isfile(destination_path):
+                logger.info(
+                    "[SAMPLE RECOVERY] Recovered committed document ID %s for '%s' despite post-commit exception.",
+                    recovered_doc["id"],
+                    safe_filename
+                )
+                doc_id = recovered_doc["id"]
+            else:
+                logger.critical(
+                    "[SAMPLE ERROR] Inconsistent state: record exists for '%s' (ID %s) but file is missing.",
+                    safe_filename,
+                    recovered_doc["id"]
+                )
+                flash("A database error occurred while registering the sample document. Please try again.", "error")
+                return redirect(url_for("pdf.index"))
+        elif recovery_lookup_succeeded and not recovered_doc:
+            _cleanup_sample_file(destination_path)
+            flash("A database error occurred while registering the sample document. Please try again.", "error")
+            return redirect(url_for("pdf.index"))
+        else:
+            # Recovery lookup itself failed: transaction state is uncertain. Preserve file for investigation.
+            logger.error(
+                "[SAMPLE ERROR] Transaction state uncertain for '%s'. Preserving file at '%s' for investigation.",
+                safe_filename,
+                destination_path
+            )
+            flash("A database error occurred while registering the sample document. Please try again.", "error")
+            return redirect(url_for("pdf.index"))
+
+    # Pre-seed high quality executive summary cache
+    sample_summary = (
+        "### Executive Overview\n\n"
+        "**Chapter 1: Foundations — Tensors, Autograd, and the Computation Graph** presents the mathematical "
+        "and architectural cornerstones of modern deep learning frameworks.\n\n"
+        "### Key Findings\n"
+        "- **Tensors & Dimensionality:** Examines multi-dimensional array operations, strided memory layouts, "
+        "and GPU-accelerated linear algebra.\n"
+        "- **Automatic Differentiation (Autograd):** Explains reverse-mode automatic differentiation, "
+        "tracking gradient tapes, and the chain rule application.\n"
+        "- **Computation Graphs:** Contrasts static graph compilation with dynamic define-by-run graphs in PyTorch.\n\n"
+        "### Strategic Takeaways\n"
+        "Provides foundational intuition for parameter optimization, tensor broadcasting, and the mechanics "
+        "underpinning multi-layer perceptrons."
+    )
+    save_document_summary(safe_filename, sample_summary, model_used="curated-demo-gemini-3.5-flash-lite")
+
+    flash("Sample document 'Foundations of Deep Learning' loaded successfully! Explore the summary, page walkthroughs, and ask grounded questions below.", "success")
+    return redirect(url_for("pdf.view_analysis", doc_id=doc_id))
+
+
 @pdf_bp.route("/upload", methods=["POST"])
+@login_required
 def upload_pdf():
     """
     Handles PDF file uploads:
+    - Requires authenticated user session via @login_required
     - Verifies 'pdf_file' exists in request.files
     - Validates file extension and PDF signature
-    - Computes SHA-256 content hash and checks for duplicate uploads
-    - Reuses existing stored document, summary, and page explanations if hash matches and file is valid
+    - Computes SHA-256 content hash and checks for duplicate uploads strictly for current user
+    - Reuses existing stored document, summary, and page explanations if hash matches user's owned document
     - Otherwise saves the file safely with a sanitized, collision-free filename
     - Extracts text page-by-page using pypdf (with latency measurement)
-    - Saves document metadata and content hash to SQLite
+    - Saves document metadata, content hash, and user_id=current_user.id to SQLite
     - Renders the results page or flashes errors
     """
     upload_t0 = time.perf_counter()
+
+    # Rate limiting guard
+    reqs, win = current_app.config.get("RATELIMIT_UPLOAD", (15, 600))
+    is_limited, retry_after = check_rate_limit("upload", reqs, win)
+    if is_limited:
+        return rate_limit_response(
+            retry_after,
+            message=f"Upload rate limit exceeded. Please wait {retry_after} seconds before uploading another document."
+        )
 
     # Check if the file part is present in the request
     if "pdf_file" not in request.files:
@@ -189,8 +377,8 @@ def upload_pdf():
     upload_folder = current_app.config["UPLOAD_FOLDER"]
     os.makedirs(upload_folder, exist_ok=True)
 
-    # Check for existing stored document with matching content hash
-    existing_doc = get_document_by_content_hash(content_hash)
+    # Check for existing stored document with matching content hash strictly owned by current user
+    existing_doc = get_document_by_content_hash_and_user(content_hash, current_user.id)
     if existing_doc:
         is_safe, existing_path = _validate_stored_filename(existing_doc["filename"], upload_folder)
         if is_safe and os.path.isfile(existing_path):
@@ -202,7 +390,8 @@ def upload_pdf():
                 safe_filename = existing_doc["filename"]
                 total_upload_ms = (time.perf_counter() - upload_t0) * 1000
                 logger.info(
-                    "[PERF] Duplicate Upload CACHE HIT | File: %s | Reused: %s | Hash: %s | Extraction: %.2f ms | Total: %.2f ms",
+                    "[PERF] Duplicate Upload CACHE HIT | User: %s | File: %s | Reused: %s | Hash: %s | Extraction: %.2f ms | Total: %.2f ms",
+                    current_user.id,
                     file.filename,
                     safe_filename,
                     content_hash,
@@ -222,7 +411,8 @@ def upload_pdf():
                         "cached": True
                     }
 
-                # Clear previous Q&A session history for newly uploaded file
+                # Clear previous Q&A session history for newly uploaded file (user-scoped)
+                session.pop(f"qa_history_{current_user.id}_{safe_filename}", None)
                 session.pop(f"qa_history_{safe_filename}", None)
 
                 # Render results page with page-by-page extracted content and cached AI controls
@@ -284,7 +474,7 @@ def upload_pdf():
         flash(extraction_result["error"] or "Failed to extract text from the PDF.", "error")
         return redirect(url_for("pdf.index"))
 
-    # Persist document metadata and content hash in the SQLite database
+    # Persist document metadata and content hash in SQLite database with current_user ownership
     try:
         insert_document(
             filename=safe_filename,
@@ -292,7 +482,8 @@ def upload_pdf():
             page_count=extraction_result["total_pages"],
             character_count=extraction_result["total_characters"],
             status="processed",
-            content_hash=content_hash
+            content_hash=content_hash,
+            user_id=current_user.id
         )
     except Exception as db_exc:
         logger.error(
@@ -316,7 +507,8 @@ def upload_pdf():
 
     total_upload_ms = (time.perf_counter() - upload_t0) * 1000
     logger.info(
-        "[PERF] Upload & Extraction Complete | Filename: %s | Pages: %d | Chars: %d | Hash: %s | Extraction: %.2f ms | Total Upload: %.2f ms",
+        "[PERF] Upload & Extraction Complete | User: %s | Filename: %s | Pages: %d | Chars: %d | Hash: %s | Extraction: %.2f ms | Total Upload: %.2f ms",
+        current_user.id,
         safe_filename,
         extraction_result["total_pages"],
         extraction_result["total_characters"],
@@ -337,7 +529,8 @@ def upload_pdf():
             "cached": True
         }
 
-    # Clear previous Q&A session history for newly uploaded file
+    # Clear previous Q&A session history for newly uploaded file (user-scoped)
+    session.pop(f"qa_history_{current_user.id}_{safe_filename}", None)
     session.pop(f"qa_history_{safe_filename}", None)
 
     # Render results page with page-by-page extracted content and AI controls
@@ -356,37 +549,41 @@ def upload_pdf():
 
 
 @pdf_bp.route("/history", methods=["GET"])
+@login_required
 def history():
     """
-    Renders the document history page displaying previously processed documents, newest first.
+    Renders the document history page displaying documents owned strictly by the authenticated user, newest first.
+    Excludes other users' documents and legacy unassigned documents.
     """
-    documents = get_all_documents()
+    documents = get_all_documents_for_user(current_user.id)
     return render_template("history.html", documents=documents)
 
 
 @pdf_bp.route("/history/<int:doc_id>", methods=["GET"])
 @pdf_bp.route("/analysis/<path:stored_filename>", methods=["GET"])
 @pdf_bp.route("/analysis/<int:doc_id>", methods=["GET"])
+@login_required
 def view_analysis(doc_id: Optional[int] = None, stored_filename: Optional[str] = None):
     """
-    Renders the complete extraction and analysis results for an existing document from history.
-    Validates document record in database and file on disk to prevent path traversal or missing data errors.
+    Renders complete extraction and analysis results for an existing document owned by the authenticated user.
+    Verifies user ownership before file, cache, or extraction access.
+    Returns HTTP 404 if the document does not exist, belongs to another user, or is unassigned.
     """
     if doc_id is not None:
-        doc = get_document_by_id(doc_id)
+        doc = get_document_for_user(doc_id, current_user.id)
     elif stored_filename:
         if stored_filename.isdigit():
-            doc = get_document_by_id(int(stored_filename))
+            doc = get_document_for_user(int(stored_filename), current_user.id)
         else:
             doc = None
         if not doc:
-            doc = get_document_by_filename(stored_filename)
+            doc = get_document_by_filename_for_user(stored_filename, current_user.id)
     else:
         doc = None
 
     if not doc:
         flash("Document record not found in history.", "error")
-        return redirect(url_for("pdf.history"))
+        return render_template("history.html", documents=get_all_documents_for_user(current_user.id)), 404
 
     upload_folder = current_app.config["UPLOAD_FOLDER"]
     is_valid, file_path = _validate_stored_filename(doc["filename"], upload_folder)
@@ -413,7 +610,7 @@ def view_analysis(doc_id: Optional[int] = None, stored_filename: Optional[str] =
             "cached": True
         }
 
-    qa_history = session.get(f"qa_history_{doc['filename']}", [])
+    qa_history = session.get(f"qa_history_{current_user.id}_{doc['filename']}") or []
     enriched_pages = _enrich_pages_with_explanations(extraction_result["pages"], doc["filename"])
 
     return render_template(
@@ -433,13 +630,17 @@ def view_analysis(doc_id: Optional[int] = None, stored_filename: Optional[str] =
 def save_key():
     """
     Handles API key management.
-    In production environments, modifying server credentials via public web requests
-    is strictly forbidden to protect against credential tampering.
-    In development environments, allows local updates only if explicitly permitted.
+    - In production environments, modifying server credentials via web requests
+      is strictly forbidden (HTTP 403).
+    - In development/staging environments, requires authenticated administrator
+      privileges (is_admin=True) to modify application credentials.
+    - Rejects unauthenticated requests with redirect/401 and non-admin requests with 403.
+    - Protected by global CSRF validation. Never logs or echoes submitted keys.
     """
     is_prod = is_production_mode(current_app.config)
     web_config_enabled = current_app.config.get("ENABLE_WEB_KEY_CONFIG", not is_prod)
 
+    # 1. Enforce production-mode restrictions
     if is_prod or not web_config_enabled:
         err_msg = "API key modification via web request is disabled in production. Please set GEMINI_API_KEY in your environment."
         if request.is_json:
@@ -447,16 +648,44 @@ def save_key():
         flash(err_msg, "error")
         return render_template("index.html"), 403
 
-    api_key = request.form.get("gemini_api_key", "").strip()
-    return_url = request.form.get("return_url", "").strip()
+    # 2. Require authentication
+    if not current_user.is_authenticated:
+        if request.is_json:
+            return jsonify({"success": False, "error": "Authentication required."}), 401
+        flash("Please sign in to update application configuration.", "error")
+        return redirect(url_for("auth.login", next=request.url))
+
+    # 3. Require administrator privileges (key is application-wide)
+    if not getattr(current_user, "is_admin", False):
+        err_msg = "Administrator privileges required to modify application credentials."
+        if request.is_json:
+            return jsonify({"success": False, "error": err_msg}), 403
+        flash(err_msg, "error")
+        return render_template("index.html"), 403
+
+    # 4. Extract credentials safely
+    data = request.get_json(silent=True) if request.is_json else request.form
+    if data is None:
+        data = request.form
+
+    api_key = str(data.get("gemini_api_key", "")).strip()
+    return_url = str(data.get("return_url", "")).strip()
 
     if not api_key:
+        if request.is_json:
+            return jsonify({"success": False, "error": "API key cannot be empty."}), 400
         flash("API key cannot be empty.", "error")
     else:
         success = save_api_key(api_key)
         if success:
+            logger.info("Application Gemini API key updated by admin user_id=%d", current_user.id)
+            if request.is_json:
+                return jsonify({"success": True, "message": "Google Gemini API key saved successfully."}), 200
             flash("Google Gemini API key saved successfully into .env!", "success")
         else:
+            logger.error("Failed to save application Gemini API key by admin user_id=%d", current_user.id)
+            if request.is_json:
+                return jsonify({"success": False, "error": "Failed to save API key. Please check filesystem permissions."}), 500
             flash("Failed to save API key. Please check filesystem permissions or set GEMINI_API_KEY in your environment.", "error")
 
     if return_url and is_safe_redirect_url(return_url):
@@ -465,29 +694,56 @@ def save_key():
 
 
 @pdf_bp.route("/summarize", methods=["POST"])
+@login_required
 def summarize():
     """
     Generates an executive summary for an uploaded document using Gemini.
+    Strictly verifies authenticated document ownership before accessing caches, files, or Gemini.
     Checks SQLite cache first to eliminate duplicate API requests.
     Supports force-regeneration via 'regenerate=true'.
     """
     summarize_t0 = time.perf_counter()
 
-    stored_filename = request.form.get("stored_filename", "").strip()
-    original_filename = request.form.get("original_filename", stored_filename)
-    regenerate = (request.form.get("regenerate") or "").strip().lower() in ("true", "1")
+    # Rate limiting guard
+    reqs, win = current_app.config.get("RATELIMIT_SUMMARIZE", (15, 600))
+    is_limited, retry_after = check_rate_limit("summarize", reqs, win)
+    if is_limited:
+        return rate_limit_response(
+            retry_after,
+            message=f"Summarization rate limit exceeded. Please wait {retry_after} seconds before requesting another summary."
+        )
+
+    data = request.get_json(silent=True) if request.is_json else request.form
+    if data is None:
+        data = request.form
+
+    stored_filename = str(data.get("stored_filename", "")).strip()
+    regenerate = str(data.get("regenerate", "")).strip().lower() in ("true", "1")
+
+    # Authorize document ownership before any cache lookup, file access, or Gemini call
+    doc = get_document_by_filename_for_user(stored_filename, current_user.id)
+    if not doc:
+        if request.is_json:
+            return jsonify({"success": False, "error": "Document not found."}), 404
+        flash("Document record not found in history.", "error")
+        return render_template("history.html", documents=get_all_documents_for_user(current_user.id)), 404
+
+    original_filename = doc["original_filename"]
 
     is_valid, file_path = _validate_stored_filename(stored_filename, current_app.config["UPLOAD_FOLDER"])
     if not is_valid:
+        if request.is_json:
+            return jsonify({"success": False, "error": "Invalid document reference or file not found."}), 404
         flash("Invalid document reference or file not found.", "error")
-        return redirect(url_for("pdf.index"))
+        return redirect(url_for("pdf.history"))
 
     # 1. Check SQLite summary cache unless force-regenerating
     cached_row = get_document_summary(stored_filename) if not regenerate else None
     if cached_row:
         total_ms = (time.perf_counter() - summarize_t0) * 1000
         logger.info(
-            "[PERF] Summarize CACHE HIT | File: %s | Model: %s | Latency: %.2f ms (Saved Gemini Call)",
+            "[PERF] Summarize CACHE HIT | User: %s | File: %s | Model: %s | Latency: %.2f ms (Saved Gemini Call)",
+            current_user.id,
             stored_filename,
             cached_row["model_used"],
             total_ms
@@ -509,7 +765,7 @@ def summarize():
         if request.is_json:
             return jsonify(summary_result)
 
-        qa_history = session.get(f"qa_history_{stored_filename}", [])
+        qa_history = session.get(f"qa_history_{current_user.id}_{stored_filename}") or []
         enriched_pages = _enrich_pages_with_explanations(extraction_result["pages"], stored_filename)
         return render_template(
             "result.html",
@@ -548,7 +804,8 @@ def summarize():
 
     total_summarize_ms = (time.perf_counter() - summarize_t0) * 1000
     logger.info(
-        "[PERF] Summarize Finished | File: %s | Extraction: %.2f ms | Success: %s | Total Route: %.2f ms",
+        "[PERF] Summarize Finished | User: %s | File: %s | Extraction: %.2f ms | Success: %s | Total Route: %.2f ms",
+        current_user.id,
         stored_filename,
         extract_ms,
         summary_result["success"],
@@ -558,7 +815,7 @@ def summarize():
     if request.is_json:
         return jsonify(summary_result)
 
-    qa_history = session.get(f"qa_history_{stored_filename}", [])
+    qa_history = session.get(f"qa_history_{current_user.id}_{stored_filename}") or []
     enriched_pages = _enrich_pages_with_explanations(extraction_result["pages"], stored_filename)
     return render_template(
         "result.html",
@@ -574,9 +831,11 @@ def summarize():
 
 
 @pdf_bp.route("/ask", methods=["POST"])
+@login_required
 def ask():
     """
     Answers a user question grounded in the uploaded document using Gemini.
+    Strictly verifies authenticated document ownership before accessing extraction, retrieval, or Gemini.
     Logs structured timings for PDF extraction, chunk retrieval, and Gemini inference.
     """
     ask_t0 = time.perf_counter()
@@ -587,15 +846,27 @@ def ask():
         data = request.form
 
     stored_filename = str(data.get("stored_filename", "")).strip()
-    original_filename = str(data.get("original_filename", stored_filename)).strip()
     question = str(data.get("question", "")).strip()
+
+    # Authorize document ownership before any extraction, retrieval, or Gemini call
+    doc = get_document_by_filename_for_user(stored_filename, current_user.id)
+    if not doc:
+        if request.is_json or request.headers.get("Accept") == "application/json":
+            return jsonify({"success": False, "error": "Document not found."}), 404
+        flash("Document record not found in history.", "error")
+        return render_template("history.html", documents=get_all_documents_for_user(current_user.id)), 404
+
+    original_filename = doc["original_filename"]
+    doc_id = doc["id"]
 
     is_valid, file_path = _validate_stored_filename(stored_filename, current_app.config["UPLOAD_FOLDER"])
     if not is_valid:
+        if request.is_json or request.headers.get("Accept") == "application/json":
+            return jsonify({"success": False, "error": "Invalid document reference or file not found."}), 404
         flash("Invalid document reference or file not found.", "error")
-        return redirect(url_for("pdf.index"))
+        return redirect(url_for("pdf.history"))
 
-    history_key = f"qa_history_{stored_filename}"
+    history_key = f"qa_history_{current_user.id}_{stored_filename}"
 
     # Handle explicit clear conversation request
     is_clear = str(data.get("clear_chat", "")).strip().lower() in ("true", "1")
@@ -610,24 +881,23 @@ def ask():
         extraction_result = extract_text_from_pdf(file_path)
     else:
         if not question:
+            if request.is_json or request.headers.get("Accept") == "application/json":
+                return jsonify({"success": False, "error": "Please enter a question about the document."}), 400
             flash("Please enter a question about the document.", "error")
-            return redirect(url_for("pdf.index"))
+            return redirect(url_for("pdf.history"))
+
+        # Rate limiting guard for question answering
+        reqs, win = current_app.config.get("RATELIMIT_ASK", (30, 600))
+        is_limited, retry_after = check_rate_limit("ask", reqs, win)
+        if is_limited:
+            return rate_limit_response(
+                retry_after,
+                message=f"Question rate limit exceeded. Please wait {retry_after} seconds before asking another question."
+            )
+
         extract_t0 = time.perf_counter()
         extraction_result = extract_text_from_pdf(file_path)
         extract_ms = (time.perf_counter() - extract_t0) * 1000
-
-        # Resolve document record ID for semantic & hybrid retrieval
-        doc_record = get_document_by_filename(stored_filename)
-        if not doc_record:
-            doc_id = insert_document(
-                filename=stored_filename,
-                original_filename=original_filename,
-                page_count=extraction_result["total_pages"],
-                character_count=extraction_result["total_characters"],
-                status="processed"
-            )
-        else:
-            doc_id = doc_record["id"]
 
         qa_result = answer_pdf_question(
             extraction_result["pages"],
@@ -639,14 +909,15 @@ def ask():
 
         total_ask_ms = (time.perf_counter() - ask_t0) * 1000
         logger.info(
-            "[PERF] QA Finished | File: %s | Extraction: %.2f ms | Success: %s | Total Route: %.2f ms",
+            "[PERF] QA Finished | User: %s | File: %s | Extraction: %.2f ms | Success: %s | Total Route: %.2f ms",
+            current_user.id,
             stored_filename,
             extract_ms,
             qa_result["success"],
             total_ask_ms
         )
 
-        qa_history = session.get(history_key, [])
+        qa_history = session.get(history_key) or []
         if qa_result.get("success"):
             max_turns = current_app.config.get("MAX_QA_HISTORY_TURNS", DEFAULT_MAX_QA_HISTORY_TURNS)
             max_q_chars = current_app.config.get("MAX_QA_QUESTION_CHARS", DEFAULT_MAX_QA_QUESTION_CHARS)
@@ -672,8 +943,9 @@ def ask():
                 qa_history = qa_history[-max_turns:]
 
             # Prune any old qa_history keys from other documents to prevent cookie accumulation
+            valid_qa_keys = {history_key}
             for k in list(session.keys()):
-                if k.startswith("qa_history_") and k != history_key:
+                if k.startswith("qa_history_") and k not in valid_qa_keys:
                     session.pop(k, None)
 
             session[history_key] = qa_history
@@ -730,18 +1002,28 @@ def ask():
 
 
 @pdf_bp.route("/explain-page", methods=["POST"])
+@login_required
 def explain_page():
     """
     Generates and caches a publication-grade walkthrough of an individual PDF page.
+    Strictly verifies authenticated document ownership before accessing caches, files, or Gemini.
     Returns JSON response with the structured explanation and cache status.
     """
     explain_t0 = time.perf_counter()
+
+    # Rate limiting guard
+    reqs, win = current_app.config.get("RATELIMIT_EXPLAIN", (30, 600))
+    is_limited, retry_after = check_rate_limit("explain", reqs, win)
+    if is_limited:
+        return rate_limit_response(
+            retry_after,
+            message=f"Page explanation rate limit exceeded. Please wait {retry_after} seconds before requesting another explanation."
+        )
 
     # Support both Form submission and JSON payload
     data = request.get_json(silent=True) or request.form
 
     stored_filename = (data.get("stored_filename") or "").strip()
-    original_filename = (data.get("original_filename") or stored_filename).strip()
     page_num_str = str(data.get("page_number", "")).strip()
     regenerate = str(data.get("regenerate", "")).strip().lower() in ("true", "1")
 
@@ -749,6 +1031,13 @@ def explain_page():
         return jsonify({"success": False, "error": "Invalid or missing page number."}), 400
 
     page_number = int(page_num_str)
+
+    # Authorize document ownership before cache lookup, file access, or Gemini call
+    doc = get_document_by_filename_for_user(stored_filename, current_user.id)
+    if not doc:
+        return jsonify({"success": False, "error": "Document not found."}), 404
+
+    original_filename = doc["original_filename"]
 
     is_valid, file_path = _validate_stored_filename(stored_filename, current_app.config["UPLOAD_FOLDER"])
     if not is_valid:
@@ -759,7 +1048,8 @@ def explain_page():
     if cached:
         total_ms = (time.perf_counter() - explain_t0) * 1000
         logger.info(
-            "[PERF] Page Explain CACHE HIT | File: %s | Page: %d | Latency: %.2f ms",
+            "[PERF] Page Explain CACHE HIT | User: %s | File: %s | Page: %d | Latency: %.2f ms",
+            current_user.id,
             stored_filename,
             page_number,
             total_ms
@@ -808,7 +1098,8 @@ def explain_page():
         result["timing_ms"]["total_ms"] = total_ms
 
     logger.info(
-        "[PERF] Page Explain Complete | File: %s | Page: %d | Success: %s | Total: %.2f ms",
+        "[PERF] Page Explain Complete | User: %s | File: %s | Page: %d | Success: %s | Total: %.2f ms",
+        current_user.id,
         stored_filename,
         page_number,
         result["success"],

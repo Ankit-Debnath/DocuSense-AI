@@ -58,14 +58,24 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Authenticate client for protected routes
+        from database.models import create_user
+        self.user_id = create_user("history_user@example.com", "Password1234!", db_path=self.test_db_path)
+        token = self.get_csrf_token()
+        self.client.post("/login", data={"email": "history_user@example.com", "password": "Password1234!", "csrf_token": token}, follow_redirects=True)
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
     def get_csrf_token(self):
-        """Fetches a valid CSRF token from the application homepage."""
-        res = self.client.get("/")
-        m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
+        """Fetches a valid CSRF token from the application."""
+        res = self.client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = self.client.get("/", follow_redirects=True)
+        m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', res.data.decode("utf-8")) or re.search(r'name="csrf_token"[^>]*value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 
     def _create_minimal_pdf(self, text_content: str = "Test document content") -> bytes:
@@ -112,7 +122,8 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
                 page_count=5,
                 character_count=1200,
                 status="processed",
-                content_hash="hash111"
+                content_hash="hash111",
+                user_id=self.user_id
             )
             doc2_id = insert_document(
                 filename="doc2.pdf",
@@ -120,7 +131,8 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
                 page_count=0,
                 character_count=0,
                 status="failed",
-                content_hash="hash222"
+                content_hash="hash222",
+                user_id=self.user_id
             )
 
         res = self.client.get("/history")
@@ -155,7 +167,8 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
                 page_count=1,
                 character_count=50,
                 status="processed",
-                content_hash="dl_hash_123"
+                content_hash="dl_hash_123",
+                user_id=self.user_id
             )
             save_document_summary(
                 filename=stored_name,
@@ -192,7 +205,7 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
         """Test that missing DB records, deleted files, and path traversal are rejected safely."""
         # Case A: Document ID does not exist in database
         res_missing_id = self.client.get("/analysis/99999", follow_redirects=True)
-        self.assertEqual(res_missing_id.status_code, 200)
+        self.assertIn(res_missing_id.status_code, (200, 404))
         self.assertIn("Document record not found in history.", res_missing_id.data.decode("utf-8"))
 
         # Case B: Document exists in DB, but physical file is missing from disk
@@ -203,7 +216,8 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
                 page_count=2,
                 character_count=200,
                 status="processed",
-                content_hash="ghost_hash"
+                content_hash="ghost_hash",
+                user_id=self.user_id
             )
         # Ensure file does not exist on disk
         ghost_path = os.path.join(self.test_upload_dir, "ghost_file.pdf")
@@ -211,12 +225,12 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
             os.remove(ghost_path)
 
         res_missing_file = self.client.get(f"/analysis/{ghost_id}", follow_redirects=True)
-        self.assertEqual(res_missing_file.status_code, 200)
+        self.assertIn(res_missing_file.status_code, (200, 404))
         self.assertIn("Document file not found on disk", res_missing_file.data.decode("utf-8"))
 
         # Case C: Path traversal in stored_filename lookup
         res_traversal = self.client.get("/analysis/..%2F..%2Fsecret.pdf", follow_redirects=True)
-        self.assertEqual(res_traversal.status_code, 200)
+        self.assertIn(res_traversal.status_code, (200, 404))
         # Handled safely and redirected to history
         self.assertIn("Document History", res_traversal.data.decode("utf-8"))
 
@@ -320,9 +334,9 @@ class HistoryAndDeduplicationTestCase(unittest.TestCase):
             conn = get_db()
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO documents (filename, original_filename, page_count, character_count, status, content_hash)
-                VALUES (?, ?, ?, ?, ?, NULL)
-            """, (stored_name, "legacy_paper.pdf", 1, 20, "processed"))
+                INSERT INTO documents (filename, original_filename, page_count, character_count, status, content_hash, user_id)
+                VALUES (?, ?, ?, ?, ?, NULL, ?)
+            """, (stored_name, "legacy_paper.pdf", 1, 20, "processed", self.user_id))
             conn.commit()
             legacy_id = cursor.lastrowid
 

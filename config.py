@@ -1,13 +1,16 @@
 import os
+from datetime import timedelta
 from typing import Any, Dict, Optional
 
 # Base directory of the project
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 
 # Attempt to load environment variables from .env
+# override=False ensures platform environment variables (e.g. Render Dashboard, system env)
+# are never accidentally overridden by a local .env file.
 try:
     from dotenv import load_dotenv
-    load_dotenv(os.path.join(BASE_DIR, ".env"), override=True)
+    load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 except ImportError:
     pass
 
@@ -26,6 +29,25 @@ INSECURE_SECRET_KEYS = {
     "test-secret",
     "12345678",
 }
+
+
+def parse_rate_limit(env_str: Optional[str], default_requests: int, default_window: int) -> tuple[int, int]:
+    """
+    Parses rate limit strings in 'requests,window_seconds' format (e.g. '10,60').
+    Falls back safely to defaults if invalid or missing.
+    """
+    if not env_str or not str(env_str).strip():
+        return (default_requests, default_window)
+    parts = str(env_str).strip().split(",")
+    if len(parts) == 2:
+        try:
+            reqs = int(parts[0].strip())
+            win = int(parts[1].strip())
+            if reqs > 0 and win > 0:
+                return (reqs, win)
+        except (ValueError, TypeError):
+            pass
+    return (default_requests, default_window)
 
 
 def is_production_mode(config_dict: Optional[Any] = None) -> bool:
@@ -160,6 +182,73 @@ def validate_cookie_security(config_dict: Any) -> None:
         raise RuntimeError(
             f"SESSION_COOKIE_SAMESITE must be 'Lax' or 'Strict' in production environment (got {cookie_samesite!r})."
         )
+
+    # Validate remember-me cookie security attributes if explicitly provided or evaluated in production
+    rem_secure = _get_val("REMEMBER_COOKIE_SECURE", True)
+    if rem_secure is not True:
+        raise RuntimeError(
+            "REMEMBER_COOKIE_SECURE must be set to True in production environment."
+        )
+
+    rem_httponly = _get_val("REMEMBER_COOKIE_HTTPONLY", True)
+    if rem_httponly is not True:
+        raise RuntimeError(
+            "REMEMBER_COOKIE_HTTPONLY must be set to True in production environment."
+        )
+
+    rem_samesite = _get_val("REMEMBER_COOKIE_SAMESITE", "Lax")
+    rem_samesite_norm = rem_samesite.strip().capitalize() if isinstance(rem_samesite, str) else None
+    if rem_samesite_norm not in ("Lax", "Strict"):
+        raise RuntimeError(
+            f"REMEMBER_COOKIE_SAMESITE must be 'Lax' or 'Strict' in production environment (got {rem_samesite!r})."
+        )
+
+
+def validate_mail_config(config_dict: Any) -> None:
+    """
+    Validates email service configuration for production deployments.
+    When running in production with SMTP backend, ensures mandatory settings are provided
+    (MAIL_SERVER, MAIL_PORT, MAIL_USERNAME, MAIL_PASSWORD, MAIL_DEFAULT_SENDER).
+    Fails fast with RuntimeError if required settings are missing.
+    Never exposes credentials or secrets in exception messages.
+    """
+    if not is_production_mode(config_dict):
+        return
+
+    def _get_val(key: str, default: Any = None) -> Any:
+        if isinstance(config_dict, dict):
+            return config_dict.get(key, default)
+        return getattr(config_dict, key, default)
+
+    # In automated test mode (TESTING=True), skip mandatory external SMTP credentials check
+    if _get_val("TESTING") is True:
+        return
+
+    backend = _get_val("MAIL_BACKEND", "smtp")
+    if isinstance(backend, str):
+        backend = backend.strip().lower()
+
+    if backend == "smtp":
+        server = _get_val("MAIL_SERVER")
+        username = _get_val("MAIL_USERNAME")
+        password = _get_val("MAIL_PASSWORD")
+        sender = _get_val("MAIL_DEFAULT_SENDER")
+
+        missing = []
+        if not server or not str(server).strip() or str(server).strip().lower() in ("localhost", "127.0.0.1"):
+            missing.append("MAIL_SERVER")
+        if not username or not str(username).strip():
+            missing.append("MAIL_USERNAME")
+        if not password or not str(password).strip():
+            missing.append("MAIL_PASSWORD")
+        if not sender or not str(sender).strip():
+            missing.append("MAIL_DEFAULT_SENDER")
+
+        if missing:
+            raise RuntimeError(
+                f"Production SMTP configuration requires valid {', '.join(missing)}. "
+                "Please configure active SMTP credentials in environment."
+            )
 
 
 # Default persistent storage locations
@@ -296,6 +385,16 @@ class Config:
     SESSION_COOKIE_SAMESITE = "Lax"
     SESSION_COOKIE_SECURE = resolve_session_cookie_secure()
 
+    # Remember-me cookie security configuration (Flask-Login)
+    REMEMBER_COOKIE_NAME = "remember_token"
+    REMEMBER_COOKIE_DURATION = timedelta(days=14)
+    REMEMBER_COOKIE_HTTPONLY = True
+    REMEMBER_COOKIE_SAMESITE = "Lax"
+    REMEMBER_COOKIE_SECURE = resolve_session_cookie_secure()
+
+    # Flask-Login session protection level ('strong' or 'basic')
+    SESSION_PROTECTION = "strong"
+
     # Web-based API key modification is strictly disabled in production
     ENABLE_WEB_KEY_CONFIG = not is_production_mode()
 
@@ -333,8 +432,8 @@ class Config:
 
     # Google Gemini API configuration
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-    # gemini-flash-lite-latest provides ~3-5s low latency responses compared to heavy tiers
-    GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
+    # gemini-3.5-flash-lite provides ultra fast (~1-4s), reliable responses for summarization and grounded Q&A
+    GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
     # Text embedding configuration for semantic RAG (gemini-embedding-001)
     EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "gemini-embedding-001")
@@ -412,6 +511,41 @@ class Config:
     except (ValueError, TypeError):
         MAX_QA_ANSWER_CHARS = 140
 
+    # Email and token verification configuration
+    MAIL_BACKEND = os.environ.get("MAIL_BACKEND", "console").strip().lower()
+    MAIL_SERVER = os.environ.get("MAIL_SERVER", "localhost")
+    try:
+        MAIL_PORT = int(os.environ.get("MAIL_PORT", "587"))
+    except (ValueError, TypeError):
+        MAIL_PORT = 587
+    MAIL_USE_TLS = os.environ.get("MAIL_USE_TLS", "1").strip().lower() in ("1", "true", "yes", "on")
+    MAIL_USE_SSL = os.environ.get("MAIL_USE_SSL", "0").strip().lower() in ("1", "true", "yes", "on")
+    MAIL_USERNAME = os.environ.get("MAIL_USERNAME")
+    MAIL_PASSWORD = os.environ.get("MAIL_PASSWORD")
+    MAIL_DEFAULT_SENDER = os.environ.get("MAIL_DEFAULT_SENDER", "noreply@docusense.ai")
+    try:
+        MAIL_TIMEOUT_SECONDS = int(os.environ.get("MAIL_TIMEOUT_SECONDS", "15"))
+    except (ValueError, TypeError):
+        MAIL_TIMEOUT_SECONDS = 15
+
+    PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:5000").rstrip("/")
+
+    try:
+        PASSWORD_RESET_MAX_AGE = int(os.environ.get("PASSWORD_RESET_MAX_AGE", "1800"))
+    except (ValueError, TypeError):
+        PASSWORD_RESET_MAX_AGE = 1800
+    PASSWORD_RESET_SALT = "password-reset"
+
+    # Application-level rate limiting configuration
+    RATELIMIT_ENABLED = os.environ.get("RATELIMIT_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
+    RATELIMIT_LOGIN = parse_rate_limit(os.environ.get("RATELIMIT_LOGIN"), 10, 60)               # 10 attempts per 60s
+    RATELIMIT_SIGNUP = parse_rate_limit(os.environ.get("RATELIMIT_SIGNUP"), 5, 3600)            # 5 signups per hour
+    RATELIMIT_FORGOT_PASSWORD = parse_rate_limit(os.environ.get("RATELIMIT_FORGOT_PASSWORD"), 5, 3600) # 5 requests per hour
+    RATELIMIT_UPLOAD = parse_rate_limit(os.environ.get("RATELIMIT_UPLOAD"), 15, 600)            # 15 uploads per 10m
+    RATELIMIT_SUMMARIZE = parse_rate_limit(os.environ.get("RATELIMIT_SUMMARIZE"), 15, 600)      # 15 summaries per 10m
+    RATELIMIT_ASK = parse_rate_limit(os.environ.get("RATELIMIT_ASK"), 30, 600)                  # 30 questions per 10m
+    RATELIMIT_EXPLAIN = parse_rate_limit(os.environ.get("RATELIMIT_EXPLAIN"), 30, 600)          # 30 page walkthroughs per 10m
+
 
 class ProductionConfig(Config):
     """Explicit production configuration requiring secure secrets."""
@@ -421,6 +555,11 @@ class ProductionConfig(Config):
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
     SESSION_COOKIE_SECURE = resolve_session_cookie_secure({"ENV": "production"})
+    REMEMBER_COOKIE_HTTPONLY = True
+    REMEMBER_COOKIE_SAMESITE = "Lax"
+    REMEMBER_COOKIE_SECURE = resolve_session_cookie_secure({"ENV": "production"})
+    SESSION_PROTECTION = "strong"
+    MAIL_BACKEND = os.environ.get("MAIL_BACKEND", "smtp").strip().lower()
 
 
 class DevelopmentConfig(Config):
@@ -431,3 +570,8 @@ class DevelopmentConfig(Config):
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
     SESSION_COOKIE_SECURE = resolve_session_cookie_secure({"ENV": "development"})
+    REMEMBER_COOKIE_HTTPONLY = True
+    REMEMBER_COOKIE_SAMESITE = "Lax"
+    REMEMBER_COOKIE_SECURE = resolve_session_cookie_secure({"ENV": "development"})
+    SESSION_PROTECTION = "strong"
+    MAIL_BACKEND = os.environ.get("MAIL_BACKEND", "console").strip().lower()

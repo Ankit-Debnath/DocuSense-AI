@@ -191,12 +191,17 @@ class AskRouteHybridRetrievalTestCase(unittest.TestCase):
             UPLOAD_FOLDER = test_upload_dir
             INSTANCE_FOLDER = test_instance_dir
             DATABASE_PATH = test_db_path
+            EMBEDDING_MODEL = "gemini-embedding-001"
 
         self.app = create_app(HybridTestConfig)
         self.client = self.app.test_client()
 
         with self.app.app_context():
             init_db(self.db_path)
+
+        from database.models import create_user
+        self.user_id = create_user("ask_user@example.com", "Password1234!", db_path=self.db_path)
+        self.client.post("/login", data={"email": "ask_user@example.com", "password": "Password1234!"}, follow_redirects=True)
 
         # Write sample PDF to uploads
         self.pdf_filename = "hybrid_doc.pdf"
@@ -210,9 +215,10 @@ class AskRouteHybridRetrievalTestCase(unittest.TestCase):
                 filename=self.pdf_filename,
                 original_filename="quantum.pdf",
                 page_count=1,
-                character_count=65,
+                character_count=71,
                 status="processed",
                 content_hash="hash_quantum",
+                user_id=self.user_id,
                 db_path=self.db_path
             )
 

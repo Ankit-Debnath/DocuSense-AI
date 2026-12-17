@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block title %}Confirm Password — DocuSense-AI (PDF Analyzer){% endblock %}
+
+{% block content %}
+<div class="auth-container">
+    <div class="auth-card">
+        <div class="auth-header">
+            <h1>Confirm Your Password</h1>
+            <p>For your security, please confirm your current password to continue.</p>
+        </div>
+
+        <form method="POST" action="{{ url_for('auth.reauth_confirm') }}" novalidate>
+            {{ form.hidden_tag() }}
+
+            <div class="form-group">
+                {{ form.password.label(class="form-label") }}
+                <div class="input-with-icon">
+                    <span class="input-icon-prefix" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                        </svg>
+                    </span>
+                    {{ form.password(class="form-control", placeholder="Enter your password", autocomplete="current-password", autofocus=true) }}
+                </div>
+                {% for error in form.password.errors %}
+                    <div class="form-error">{{ error }}</div>
+                {% endfor %}
+            </div>
+
+            {{ form.submit(class="btn-submit") }}
+        </form>
+
+        <div class="auth-footer">
+            <p><a href="{{ url_for('auth.account') }}">Cancel and return to Account</a></p>
+        </div>
+    </div>
+</div>
+{% endblock %}

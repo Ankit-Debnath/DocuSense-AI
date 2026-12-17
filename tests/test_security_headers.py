@@ -40,6 +40,13 @@ class SecurityHeadersTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Seed authenticated user
+        from database.models import create_user
+        self.user_id = create_user("secuser@example.com", "Password123!", is_verified=True, db_path=self.test_db_path)
+        token_res = self.client.get("/csrf-token")
+        token = token_res.get_json()["csrf_token"]
+        self.client.post("/login", data={"email": "secuser@example.com", "password": "Password123!", "csrf_token": token}, follow_redirects=True)
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
@@ -131,7 +138,7 @@ class SecurityHeadersTestCase(unittest.TestCase):
         client = app.test_client()
 
         # Secure HTTPS request (request.is_secure is True)
-        res = client.get("/", base_url="https://localhost")
+        res = client.get("/", base_url="https://localhost", follow_redirects=True)
         self.assertEqual(res.status_code, 200)
         self.assertIn("Strict-Transport-Security", res.headers)
         hsts_value = res.headers.get("Strict-Transport-Security")

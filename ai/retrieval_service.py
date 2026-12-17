@@ -145,8 +145,24 @@ def retrieve_semantic_chunks(
     if not cleaned_query:
         return []
 
-    # 1. Generate query embedding using existing embed_query service
-    resolved_model = model_name or get_embedding_model_name()
+    # 1. Load stored document chunks for the requested document first
+    try:
+        rows = get_document_chunks(document_id, db_path=db_path)
+    except Exception as exc:
+        logger.error("Failed to load chunks from database for document_id=%d: %s", document_id, exc)
+        return []
+
+    if not rows:
+        logger.info("No stored chunks found for document_id=%d. Semantic retrieval unavailable.", document_id)
+        return []
+
+    # 2. Resolve embedding model (explicit override or stored model or active configured model)
+    if model_name:
+        resolved_model = model_name
+    else:
+        stored_model_candidate = rows[0]["embedding_model"] if rows else None
+        resolved_model = stored_model_candidate or get_embedding_model_name()
+
     try:
         query_vec = embed_query(cleaned_query, client=client, model_name=resolved_model)
     except Exception as exc:
@@ -159,17 +175,6 @@ def retrieve_semantic_chunks(
 
     query_dim = len(query_vec)
     normalized_active_model = normalize_model_name(resolved_model)
-
-    # 2. Load stored document chunks for the requested document
-    try:
-        rows = get_document_chunks(document_id, db_path=db_path)
-    except Exception as exc:
-        logger.error("Failed to load chunks from database for document_id=%d: %s", document_id, exc)
-        return []
-
-    if not rows:
-        logger.info("No stored chunks found for document_id=%d. Semantic retrieval unavailable.", document_id)
-        return []
 
     # 3. Score chunks with dimension and model compatibility safeguards
     candidates: List[Dict[str, Any]] = []

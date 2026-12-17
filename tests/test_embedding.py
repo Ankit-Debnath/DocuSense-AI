@@ -6,6 +6,7 @@ Zero external API calls are made.
 """
 
 import math
+import os
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +23,16 @@ from ai.embedding_client import (
 
 
 class EmbeddingServiceTestCase(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = patch("ai.llm_client._get_from_env_file", return_value=None)
+        self.env_patcher.start()
+        self._orig_embedding_model = os.environ.pop("EMBEDDING_MODEL", None)
+
+    def tearDown(self):
+        if self._orig_embedding_model is not None:
+            os.environ["EMBEDDING_MODEL"] = self._orig_embedding_model
+        self.env_patcher.stop()
+
     def _create_mock_embedding_item(self, values):
         """Helper to create a mock ContentEmbedding item with .values attribute."""
         item = MagicMock()

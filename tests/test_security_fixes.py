@@ -40,15 +40,30 @@ class SecurityFixesTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Create administrator account and authenticate client for authorized endpoints
+        from database.models import create_user
+        self.admin_user_id = create_user(
+            "admin_sec@example.com",
+            "Password1234!",
+            is_admin=True,
+            db_path=self.test_db_path,
+        )
+        token = self.get_csrf_token("/login")
+        self.client.post("/login", data={
+            "email": "admin_sec@example.com",
+            "password": "Password1234!",
+            "csrf_token": token,
+        })
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
-    def get_csrf_token(self):
-        """Extracts the CSRF token rendered in the homepage form."""
-        res = self.client.get("/")
-        match = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
-        self.assertIsNotNone(match, "CSRF token must be present in homepage form")
+    def get_csrf_token(self, path="/"):
+        """Extracts the CSRF token rendered in the form."""
+        res = self.client.get(path)
+        match = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', res.data.decode("utf-8"))
+        self.assertIsNotNone(match, f"CSRF token must be present in {path} form")
         return match.group(1)
 
     # =========================================================================
@@ -250,7 +265,7 @@ class SecurityFixesTestCase(unittest.TestCase):
         pdf_bytes = io.BytesIO()
         writer.write(pdf_bytes)
 
-        token = self.get_csrf_token()
+        token = self.get_csrf_token("/")
         upload_res = self.client.post("/upload", data={
             "pdf_file": (io.BytesIO(pdf_bytes.getvalue()), "cdn_check.pdf"),
             "csrf_token": token

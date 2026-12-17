@@ -17,6 +17,7 @@ from unittest.mock import patch, MagicMock
 import pypdf
 from app import create_app
 from config import Config
+from database.models import create_user, insert_document
 from pdf_processing.extractor import extract_text_from_pdf, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_EXTRACTED_CHARACTERS
 
 
@@ -57,12 +58,21 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Seed authenticated user
+        self.user_id = create_user("reliability@example.com", "Password123!", is_verified=True, db_path=self.test_db_path)
+        token = self.get_csrf_token()
+        self.client.post("/login", data={"email": "reliability@example.com", "password": "Password123!", "csrf_token": token}, follow_redirects=True)
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
     def get_csrf_token(self):
-        res = self.client.get("/")
+        res = self.client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = self.client.get("/", follow_redirects=True)
         m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 
@@ -72,6 +82,8 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
         pdf_path = os.path.join(self.test_upload_dir, "cookie_test.pdf")
         with open(pdf_path, "wb") as f:
             f.write(pdf_bytes)
+
+        insert_document("cookie_test.pdf", "cookie_test.pdf", 1, 100, "processed", user_id=self.user_id, db_path=self.test_db_path)
 
         token = self.get_csrf_token()
         huge_answer = "This is a detailed analysis of neural mechanism with equations and tables. " * 30  # ~2,200 chars
@@ -104,7 +116,7 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
 
             # Inspect session payload directly
             with self.client.session_transaction() as sess:
-                history = sess.get("qa_history_cookie_test.pdf", [])
+                history = sess.get(f"qa_history_{self.user_id}_cookie_test.pdf", [])
                 self.assertEqual(len(history), 5)
                 for item in history:
                     # Stored answer is compact and does not store the full 2,200-character blob
@@ -117,6 +129,8 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
         pdf_path = os.path.join(self.test_upload_dir, "fail_qa.pdf")
         with open(pdf_path, "wb") as f:
             f.write(pdf_bytes)
+
+        insert_document("fail_qa.pdf", "fail_qa.pdf", 1, 100, "processed", user_id=self.user_id, db_path=self.test_db_path)
 
         token = self.get_csrf_token()
 
@@ -139,7 +153,7 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
             self.assertIn(b"temporarily unavailable", res.data)
 
             with self.client.session_transaction() as sess:
-                history = sess.get("qa_history_fail_qa.pdf", [])
+                history = sess.get(f"qa_history_{self.user_id}_fail_qa.pdf", [])
                 self.assertEqual(len(history), 0)
 
     def test_cross_document_history_pruning_prevents_cookie_accumulation(self):
@@ -151,6 +165,9 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
             f.write(pdf_bytes)
         with open(doc2_path, "wb") as f:
             f.write(pdf_bytes)
+
+        insert_document("doc1.pdf", "doc1.pdf", 1, 100, "processed", user_id=self.user_id, db_path=self.test_db_path)
+        insert_document("doc2.pdf", "doc2.pdf", 1, 100, "processed", user_id=self.user_id, db_path=self.test_db_path)
 
         token = self.get_csrf_token()
 
@@ -170,7 +187,7 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
             })
 
             with self.client.session_transaction() as sess:
-                self.assertIn("qa_history_doc1.pdf", sess)
+                self.assertIn(f"qa_history_{self.user_id}_doc1.pdf", sess)
 
             # Now ask on doc2
             mock_ask.return_value = {
@@ -188,8 +205,8 @@ class SessionCookieReliabilityTestCase(unittest.TestCase):
 
             # Verify doc2 history is active and old doc1 history was pruned from the session cookie
             with self.client.session_transaction() as sess:
-                self.assertIn("qa_history_doc2.pdf", sess)
-                self.assertNotIn("qa_history_doc1.pdf", sess)
+                self.assertIn(f"qa_history_{self.user_id}_doc2.pdf", sess)
+                self.assertNotIn(f"qa_history_{self.user_id}_doc1.pdf", sess)
 
 
 class PDFPageAndCharacterLimitsTestCase(unittest.TestCase):
@@ -209,12 +226,21 @@ class PDFPageAndCharacterLimitsTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Seed authenticated user
+        self.user_id = create_user("limits@example.com", "Password123!", is_verified=True, db_path=self.test_db_path)
+        token = self.get_csrf_token()
+        self.client.post("/login", data={"email": "limits@example.com", "password": "Password123!", "csrf_token": token}, follow_redirects=True)
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
     def get_csrf_token(self):
-        res = self.client.get("/")
+        res = self.client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = self.client.get("/", follow_redirects=True)
         m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 
@@ -296,12 +322,21 @@ class DatabaseInsertionCleanupTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Seed authenticated user
+        self.user_id = create_user("cleanup@example.com", "Password123!", is_verified=True, db_path=self.test_db_path)
+        token = self.get_csrf_token()
+        self.client.post("/login", data={"email": "cleanup@example.com", "password": "Password123!", "csrf_token": token}, follow_redirects=True)
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
     def get_csrf_token(self):
-        res = self.client.get("/")
+        res = self.client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = self.client.get("/", follow_redirects=True)
         m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 
@@ -391,12 +426,21 @@ class UploadFailureCleanupHardeningTestCase(unittest.TestCase):
         self.app = create_app(CustomConfig)
         self.client = self.app.test_client()
 
+        # Seed authenticated user
+        self.user_id = create_user("hardening@example.com", "Password123!", is_verified=True, db_path=self.test_db_path)
+        token = self.get_csrf_token()
+        self.client.post("/login", data={"email": "hardening@example.com", "password": "Password123!", "csrf_token": token}, follow_redirects=True)
+
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
     def get_csrf_token(self):
-        res = self.client.get("/")
+        res = self.client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = self.client.get("/", follow_redirects=True)
         m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
 

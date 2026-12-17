@@ -139,46 +139,87 @@ def init_observability(app: Flask) -> None:
 
         return response
 
+    def _is_api_or_json_request() -> bool:
+        """
+        Determines whether the incoming request expects a JSON response
+        (e.g. AJAX headers, API endpoints, or Accept: application/json).
+        """
+        if not has_request_context():
+            return False
+        if request.is_json:
+            return True
+        path = request.path
+        if path.startswith("/api/"):
+            return True
+        if path in ("/explain-page", "/healthz", "/ready", "/ask", "/summarize"):
+            return True
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return True
+        accept = request.headers.get("Accept", "")
+        if "application/json" in accept and "text/html" not in accept:
+            return True
+        return False
+
+    @app.errorhandler(403)
+    def handle_forbidden(error):
+        req_id = getattr(g, "request_id", None) or generate_request_id()
+        if _is_api_or_json_request():
+            return jsonify({
+                "success": False,
+                "error": "Access forbidden: you do not have permission to access this resource.",
+                "status": 403,
+                "request_id": req_id
+            }), 403
+        try:
+            return render_template("403.html", request_id=req_id), 403
+        except Exception:
+            return "403 Forbidden", 403, {"Content-Type": "text/plain; charset=utf-8"}
+
+    @app.errorhandler(404)
+    def handle_not_found(error):
+        req_id = getattr(g, "request_id", None) or generate_request_id()
+        if _is_api_or_json_request():
+            return jsonify({
+                "success": False,
+                "error": "The requested resource was not found.",
+                "status": 404,
+                "request_id": req_id
+            }), 404
+        try:
+            return render_template("404.html", request_id=req_id), 404
+        except Exception:
+            return "404 Not Found", 404, {"Content-Type": "text/plain; charset=utf-8"}
+
+    @app.errorhandler(500)
+    def handle_server_error(error):
+        req_id = getattr(g, "request_id", None) or generate_request_id()
+        if _is_api_or_json_request():
+            return jsonify({
+                "success": False,
+                "error": "An internal server error occurred.",
+                "status": 500,
+                "request_id": req_id
+            }), 500
+        try:
+            return render_template("500.html", request_id=req_id), 500
+        except Exception:
+            return "500 Internal Server Error", 500, {"Content-Type": "text/plain; charset=utf-8"}
+
     @app.errorhandler(Exception)
     def handle_unhandled_exception(error):
-        # Pass standard HTTP exceptions (404, 405, 400, etc.) through to Flask default handling
         if isinstance(error, HTTPException):
+            if error.code == 403:
+                return handle_forbidden(error)
+            elif error.code == 404:
+                return handle_not_found(error)
+            elif error.code == 500:
+                return handle_server_error(error)
             return error
 
-        req_id = getattr(g, "request_id", None)
-        if not req_id:
-            req_id = generate_request_id()
-            g.request_id = req_id
-
-        # Correlated error logging with stack trace on server side
+        req_id = getattr(g, "request_id", None) or generate_request_id()
         request_logger.error(
             f"request_id={req_id} unhandled_exception={type(error).__name__}",
             exc_info=True,
             extra={"request_id": req_id, "error_type": type(error).__name__}
         )
-
-        is_ajax_or_api = (
-            request.is_json
-            or request.path in ("/explain-page", "/healthz", "/ready")
-            or request.path.startswith("/api/")
-            or request.headers.get("X-Requested-With") == "XMLHttpRequest"
-            or "application/json" in request.headers.get("Accept", "")
-        )
-        if is_ajax_or_api:
-            resp = jsonify({
-                "success": False,
-                "error": "An internal server error occurred.",
-                "request_id": req_id
-            })
-            resp.status_code = 500
-            return resp
-
-        try:
-            flash("An unexpected server error occurred. Please try again.", "error")
-            return render_template("index.html"), 500
-        except Exception:
-            return (
-                "An unexpected server error occurred. Please try again.",
-                500,
-                {"Content-Type": "text/plain; charset=utf-8"}
-            )
+        return handle_server_error(error)

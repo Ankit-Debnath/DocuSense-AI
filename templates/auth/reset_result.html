@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block title %}Password Reset — DocuSense-AI (PDF Analyzer){% endblock %}
+
+{% block content %}
+<div class="verify-container">
+    <div class="verify-card">
+        {% if success %}
+            <div class="verify-icon success">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+            </div>
+            <h1 class="verify-title success">Password Reset Successful</h1>
+            <p class="verify-message">{{ message }}</p>
+            <a href="{{ url_for('auth.login') }}" class="btn-action-primary" style="width: 100%; box-sizing: border-box;">Proceed to Sign In</a>
+            <div style="margin-top: 1rem;">
+                <a href="{{ url_for('pdf.index') }}" style="color: var(--text-secondary); font-size: 0.88rem; text-decoration: none;">Return to Homepage</a>
+            </div>
+        {% else %}
+            <div class="verify-icon error">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+            </div>
+            <h1 class="verify-title error">Password Reset Link Invalid</h1>
+            <p class="verify-message">{{ message }}</p>
+            <a href="{{ url_for('auth.forgot_password') }}" class="btn-action-primary" style="width: 100%; box-sizing: border-box;">Request New Reset Link</a>
+            <div style="margin-top: 1rem;">
+                <a href="{{ url_for('auth.login') }}" style="color: var(--brand-indigo); font-size: 0.88rem; text-decoration: none; font-weight: 500;">Return to Sign In</a>
+            </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

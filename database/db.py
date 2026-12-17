@@ -75,6 +75,31 @@ def init_db(db_path=None):
         with conn:
             cursor = conn.cursor()
 
+            # Create users table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT UNIQUE NOT NULL COLLATE NOCASE,
+                    password_hash TEXT,
+                    is_verified BOOLEAN NOT NULL DEFAULT 0,
+                    is_active BOOLEAN NOT NULL DEFAULT 1,
+                    is_admin BOOLEAN NOT NULL DEFAULT 0,
+                    auth_provider TEXT NOT NULL DEFAULT 'local',
+                    google_id TEXT UNIQUE,
+                    session_version INTEGER NOT NULL DEFAULT 1,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id);")
+
+            # Safe backward-compatible migration: add session_version column if missing in legacy databases
+            cursor.execute("PRAGMA table_info(users);")
+            user_columns = [col[1] for col in cursor.fetchall()]
+            if "session_version" not in user_columns:
+                cursor.execute("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;")
+
             # Create the documents table
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS documents (
@@ -85,7 +110,8 @@ def init_db(db_path=None):
                     page_count INTEGER NOT NULL,
                     character_count INTEGER NOT NULL,
                     status TEXT NOT NULL,
-                    content_hash TEXT
+                    content_hash TEXT,
+                    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
                 );
             """)
 
@@ -96,6 +122,12 @@ def init_db(db_path=None):
                 cursor.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT;")
 
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_content_hash ON documents(content_hash);")
+
+            # Safe backward-compatible migration: add nullable user_id column if missing in legacy databases
+            if "user_id" not in columns:
+                cursor.execute("ALTER TABLE documents ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;")
+
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_documents_user_id ON documents(user_id);")
 
             # Create document_summaries cache table to prevent redundant re-summarization
             cursor.execute("""
@@ -137,6 +169,58 @@ def init_db(db_path=None):
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_id ON document_chunks(document_id);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_document_chunks_page ON document_chunks(document_id, page_number);")
+
+            # Create pending_file_deletions table for durable, retryable physical PDF cleanup
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pending_file_deletions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    filename TEXT NOT NULL UNIQUE,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    locked_at REAL,
+                    next_retry_at REAL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pending_file_deletions_filename ON pending_file_deletions(filename);")
+
+            # Backward-compatible column check and migration for existing databases
+            cursor.execute("PRAGMA table_info(pending_file_deletions);")
+            existing_pfd_cols = {col["name"] for col in cursor.fetchall()}
+            if "status" not in existing_pfd_cols:
+                cursor.execute("ALTER TABLE pending_file_deletions ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';")
+            if "locked_at" not in existing_pfd_cols:
+                cursor.execute("ALTER TABLE pending_file_deletions ADD COLUMN locked_at REAL;")
+            if "next_retry_at" not in existing_pfd_cols:
+                cursor.execute("ALTER TABLE pending_file_deletions ADD COLUMN next_retry_at REAL DEFAULT 0;")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_pending_file_deletions_status ON pending_file_deletions(status, next_retry_at);")
+
+            # Create account_deletion_authorizations table for genuine server-side single-use deletion nonce verification
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS account_deletion_authorizations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    nonce TEXT NOT NULL UNIQUE,
+                    purpose TEXT NOT NULL DEFAULT 'google_account_deletion',
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    used_at REAL
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_del_auth_nonce ON account_deletion_authorizations(nonce);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_del_auth_user ON account_deletion_authorizations(user_id);")
+
+            # Create request_rate_limits table for multi-worker application-level rate limiting
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS request_rate_limits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    key TEXT NOT NULL,
+                    timestamp REAL NOT NULL
+                );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_rate_limits_key_ts ON request_rate_limits(key, timestamp);")
     finally:
         conn.close()
 

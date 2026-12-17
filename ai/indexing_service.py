@@ -26,7 +26,8 @@ from database.models import (
     save_document_chunks,
     count_document_chunks,
     get_document_chunks,
-    delete_document_chunks
+    delete_document_chunks,
+    get_document_embedding_model
 )
 
 logger = logging.getLogger("pdf_analyzer.indexing")
@@ -56,31 +57,52 @@ class IndexingError(Exception):
 
 def get_document_indexing_status(
     document_id: int,
+    target_model: Optional[str] = None,
     db_path: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Checks whether a document has been successfully indexed with embeddings in SQLite.
+    Checks whether a document has been successfully indexed with embeddings in SQLite,
+    and inspects the stored embedding model to detect stale indexes when the model changes.
 
     Parameters:
         document_id: Integer primary key ID of the document.
+        target_model: Optional target embedding model name (defaults to active configured model).
         db_path: Optional database path override.
 
     Returns:
-        Dict[str, Any]: Status dict with 'document_id', 'indexed', and 'chunk_count'.
+        Dict[str, Any]: Status dict with 'document_id', 'indexed', 'chunk_count',
+                        'stored_model', 'target_model', 'is_stale', and 'error'.
     """
     if not isinstance(document_id, int) or document_id <= 0:
         return {
             "document_id": document_id,
             "indexed": False,
             "chunk_count": 0,
+            "stored_model": None,
+            "target_model": target_model or "",
+            "is_stale": False,
             "error": "Invalid document ID."
         }
 
     count = count_document_chunks(document_id, db_path=db_path)
+    stored_model = get_document_embedding_model(document_id, db_path=db_path)
+    active_target = target_model or get_embedding_model_name()
+
+    is_stale = False
+    if count > 0 and stored_model:
+        from ai.retrieval_service import normalize_model_name
+        norm_stored = normalize_model_name(stored_model)
+        norm_target = normalize_model_name(active_target)
+        if norm_stored != norm_target:
+            is_stale = True
+
     return {
         "document_id": document_id,
         "indexed": count > 0,
         "chunk_count": count,
+        "stored_model": stored_model,
+        "target_model": active_target,
+        "is_stale": is_stale,
         "error": None
     }
 
@@ -96,10 +118,11 @@ def ensure_document_indexed(
     db_path: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Ensures that a document is indexed in SQLite vector storage.
-    If already indexed, reuses the existing index immediately without re-indexing.
-    If not yet indexed, executes index_document() under a document-level lock
-    to safely prevent redundant simultaneous Gemini embedding calls.
+    Ensures that a document is indexed in SQLite vector storage using the active embedding model.
+    - If already indexed with the matching model, reuses the existing index immediately.
+    - If indexed with an older or different model, detects the stale index and triggers re-indexing.
+    - Executes index_document() under a document-level lock to prevent concurrent redundant calls.
+    - Preserves existing valid chunks if embedding generation fails during re-indexing.
 
     Parameters:
         document_id: Integer document ID.
@@ -124,9 +147,11 @@ def ensure_document_indexed(
             "error": f"Invalid document ID: {document_id!r}"
         }
 
+    resolved_target = model_name or get_embedding_model_name()
+
     # 1. Fast check without acquiring document lock
-    current_status = get_document_indexing_status(document_id, db_path=db_path)
-    if current_status.get("indexed") and current_status.get("chunk_count", 0) > 0:
+    current_status = get_document_indexing_status(document_id, target_model=resolved_target, db_path=db_path)
+    if current_status.get("indexed") and not current_status.get("is_stale") and current_status.get("chunk_count", 0) > 0:
         return {
             "document_id": document_id,
             "indexed": True,
@@ -139,8 +164,8 @@ def ensure_document_indexed(
     doc_lock = _get_document_lock(document_id)
     with doc_lock:
         # Double check inside the lock
-        current_status = get_document_indexing_status(document_id, db_path=db_path)
-        if current_status.get("indexed") and current_status.get("chunk_count", 0) > 0:
+        current_status = get_document_indexing_status(document_id, target_model=resolved_target, db_path=db_path)
+        if current_status.get("indexed") and not current_status.get("is_stale") and current_status.get("chunk_count", 0) > 0:
             return {
                 "document_id": document_id,
                 "indexed": True,
@@ -149,23 +174,34 @@ def ensure_document_indexed(
                 "error": None
             }
 
-        # 3. Perform on-demand indexing
+        if current_status.get("is_stale"):
+            logger.info(
+                "Stale index detected for document_id=%d: stored model '%s' != target model '%s'. Triggering atomic re-indexing.",
+                document_id,
+                current_status.get("stored_model"),
+                resolved_target
+            )
+
+        # 3. Perform on-demand indexing / re-indexing
         index_res = index_document(
             document_id=document_id,
             file_path=file_path,
             client=client,
-            model_name=model_name,
+            model_name=resolved_target,
             batch_size=batch_size,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             db_path=db_path
         )
 
+        success = index_res.get("success", False)
+        # If re-indexing failed, previous valid chunks are preserved in SQLite.
+        # But report indexed=False for this target model so callers know target model index is unavailable.
         return {
             "document_id": document_id,
-            "indexed": index_res.get("success", False),
-            "chunk_count": index_res.get("chunk_count", 0),
-            "freshly_indexed": index_res.get("success", False),
+            "indexed": success,
+            "chunk_count": index_res.get("chunk_count", 0) if success else current_status.get("chunk_count", 0),
+            "freshly_indexed": success,
             "error": index_res.get("error")
         }
 

@@ -115,6 +115,10 @@ class GroundedQATestCase(unittest.TestCase):
         with self.app.app_context():
             init_db(self.db_path)
 
+        from database.models import create_user
+        self.user_id = create_user("qa_user@example.com", "Password1234!", db_path=self.db_path)
+        self.client.post("/login", data={"email": "qa_user@example.com", "password": "Password1234!"}, follow_redirects=True)
+
         # Write sample PDF to uploads
         self.pdf_filename = "apollo_mission.pdf"
         self.pdf_path = os.path.join(self.upload_dir, self.pdf_filename)
@@ -129,6 +133,7 @@ class GroundedQATestCase(unittest.TestCase):
                 character_count=100,
                 status="processed",
                 content_hash="hash_apollo_11",
+                user_id=self.user_id,
                 db_path=self.db_path
             )
 
@@ -771,7 +776,7 @@ class GroundedQATestCase(unittest.TestCase):
                 self.assertEqual(res.status_code, 200)
 
             with self.client.session_transaction() as sess:
-                history = sess.get(f"qa_history_{self.pdf_filename}", [])
+                history = sess.get(f"qa_history_{self.user_id}_{self.pdf_filename}", [])
                 self.assertEqual(len(history), 3)
                 self.assertEqual(history[-1]["citation_status"], "verified")
                 self.assertEqual(history[-1]["verified_citations"], [1])
@@ -803,7 +808,7 @@ class GroundedQATestCase(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
 
             with self.client.session_transaction() as sess:
-                history = sess.get(f"qa_history_{self.pdf_filename}", [])
+                history = sess.get(f"qa_history_{self.user_id}_{self.pdf_filename}", [])
                 self.assertTrue(len(history) > 0)
                 for item in history:
                     self.assertNotIn("evidence_passages", item)
@@ -823,12 +828,12 @@ class GroundedQATestCase(unittest.TestCase):
         self.assertEqual(res_clear.status_code, 200)
         self.assertTrue(res_clear.get_json()["cleared"])
 
-        # 2. Invalid filename redirect
+        # 2. Invalid filename returns 404 or redirect
         res_invalid = self.client.post("/ask", data={
             "stored_filename": "non_existent.pdf",
             "question": "Where is it?"
         })
-        self.assertEqual(res_invalid.status_code, 302)
+        self.assertIn(res_invalid.status_code, (302, 404))
 
         # 3. Empty question redirect
         res_empty = self.client.post("/ask", data={
@@ -1329,7 +1334,7 @@ class GroundedQATestCase(unittest.TestCase):
     def test_41_frontend_legacy_unverified_rendering(self):
         """Test 4: Legacy unverified responses clearly distinguished from verified status."""
         with self.client.session_transaction() as sess:
-            sess[f"qa_history_{self.pdf_filename}"] = [
+            sess[f"qa_history_{self.user_id}_{self.pdf_filename}"] = [
                 {
                     "question": "Legacy question?",
                     "answer": "Legacy plain text answer [Page 1].",
@@ -1353,7 +1358,7 @@ class GroundedQATestCase(unittest.TestCase):
     def test_42_frontend_historical_turns_multi_turn_preservation(self):
         """Test 5: Historical turns each retain their own verification or abstention status."""
         with self.client.session_transaction() as sess:
-            sess[f"qa_history_{self.pdf_filename}"] = [
+            sess[f"qa_history_{self.user_id}_{self.pdf_filename}"] = [
                 {
                     "question": "Turn 1 question?",
                     "answer": "Turn 1 answer [Page 1].",
@@ -1391,7 +1396,7 @@ class GroundedQATestCase(unittest.TestCase):
         # Simulate 8 turns to exceed MAX_QA_HISTORY_TURNS (default 5)
         for i in range(8):
             with self.client.session_transaction() as sess:
-                key = f"qa_history_{self.pdf_filename}"
+                key = f"qa_history_{self.user_id}_{self.pdf_filename}"
                 hist = sess.get(key, [])
                 hist.append({
                     "question": f"Question {i}: " + ("x" * 200),
@@ -1423,7 +1428,7 @@ class GroundedQATestCase(unittest.TestCase):
 
         # Inspect final session state
         with self.client.session_transaction() as sess:
-            final_hist = sess[f"qa_history_{self.pdf_filename}"]
+            final_hist = sess[f"qa_history_{self.user_id}_{self.pdf_filename}"]
             self.assertLessEqual(len(final_hist), 5)
             for item in final_hist:
                 self.assertLessEqual(len(item["question"]), 120)
@@ -1448,7 +1453,7 @@ class GroundedQATestCase(unittest.TestCase):
             "success": True
         }
         with self.client.session_transaction() as sess:
-            sess[f"qa_history_{self.pdf_filename}"] = [hostile_turn]
+            sess[f"qa_history_{self.user_id}_{self.pdf_filename}"] = [hostile_turn]
 
         res = self.client.get(f"/analysis/{self.doc_id}")
         self.assertEqual(res.status_code, 200)
@@ -1475,13 +1480,14 @@ class GroundedQATestCase(unittest.TestCase):
         self.assertTrue(res_clear.get_json()["cleared"])
 
         with self.client.session_transaction() as sess:
+            self.assertNotIn(f"qa_history_{self.user_id}_{self.pdf_filename}", sess)
             self.assertNotIn(f"qa_history_{self.pdf_filename}", sess)
 
     def test_46_invalid_citations_after_one_historical_turn(self):
         """Step 6.4.4: Invalid citation response renders correctly when 1 prior turn exists."""
         # Setup 1 successful turn in session
         with self.client.session_transaction() as sess:
-            sess[f"qa_history_{self.pdf_filename}"] = [
+            sess[f"qa_history_{self.user_id}_{self.pdf_filename}"] = [
                 {
                     "question": "When did Apollo 11 launch?",
                     "answer": "Launched in July 1969 [Page 1].",
@@ -1541,7 +1547,7 @@ class GroundedQATestCase(unittest.TestCase):
 
         # 4. Session persistence policy: invalid turn is NOT added to session cookie
         with self.client.session_transaction() as sess:
-            history = sess.get(f"qa_history_{self.pdf_filename}", [])
+            history = sess.get(f"qa_history_{self.user_id}_{self.pdf_filename}", [])
             self.assertEqual(len(history), 1)
             self.assertEqual(history[0]["question"], "When did Apollo 11 launch?")
             self.assertTrue(history[0]["success"])
@@ -1549,7 +1555,7 @@ class GroundedQATestCase(unittest.TestCase):
     def test_47_invalid_citations_after_multiple_historical_turns(self):
         """Step 6.4.4: Invalid citation response renders correctly after multiple prior turns."""
         with self.client.session_transaction() as sess:
-            sess[f"qa_history_{self.pdf_filename}"] = [
+            sess[f"qa_history_{self.user_id}_{self.pdf_filename}"] = [
                 {
                     "question": "Turn 1: Launch year?",
                     "answer": "1969 [Page 1].",
@@ -1619,7 +1625,7 @@ class GroundedQATestCase(unittest.TestCase):
 
         # Session retains only the 2 prior successful turns
         with self.client.session_transaction() as sess:
-            history = sess.get(f"qa_history_{self.pdf_filename}", [])
+            history = sess.get(f"qa_history_{self.user_id}_{self.pdf_filename}", [])
             self.assertEqual(len(history), 2)
             self.assertEqual(history[0]["question"], "Turn 1: Launch year?")
             self.assertEqual(history[1]["question"], "Turn 2: Astronaut count?")
@@ -1665,7 +1671,7 @@ class GroundedQATestCase(unittest.TestCase):
 
         # Not saved to session
         with self.client.session_transaction() as sess:
-            history = sess.get(f"qa_history_{self.pdf_filename}", [])
+            history = sess.get(f"qa_history_{self.user_id}_{self.pdf_filename}", [])
             self.assertEqual(len(history), 0)
 
         # Subsequent GET request to analysis page shows empty conversation
@@ -1752,7 +1758,7 @@ class GroundedQATestCase(unittest.TestCase):
     def test_51_legacy_unknown_and_session_evidence_exclusion(self):
         """Step 6.4.4: Legacy/unknown statuses fail safe and session strictly excludes evidence passages."""
         with self.client.session_transaction() as sess:
-            sess[f"qa_history_{self.pdf_filename}"] = [
+            sess[f"qa_history_{self.user_id}_{self.pdf_filename}"] = [
                 {
                     "question": "Legacy question?",
                     "answer": "Legacy answer text [Page 1].",
@@ -1787,7 +1793,7 @@ class GroundedQATestCase(unittest.TestCase):
 
         # 2. Verify session items strictly exclude evidence_passages
         with self.client.session_transaction() as sess:
-            hist = sess.get(f"qa_history_{self.pdf_filename}", [])
+            hist = sess.get(f"qa_history_{self.user_id}_{self.pdf_filename}", [])
             self.assertEqual(len(hist), 2)
             for item in hist:
                 self.assertNotIn("evidence_passages", item)

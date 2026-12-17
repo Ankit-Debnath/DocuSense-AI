@@ -190,7 +190,11 @@ function bindCitationPills() {
 
             const pageAccordion = document.getElementById(`page-item-${pageNum}`);
             if (pageAccordion) {
+                const wasOpen = pageAccordion.open;
                 pageAccordion.open = true;
+                if (!wasOpen) {
+                    pageAccordion.dispatchEvent(new Event("toggle"));
+                }
                 pageAccordion.scrollIntoView({ behavior: "smooth", block: "center" });
 
                 pageAccordion.classList.add("page-accordion-highlight");
@@ -310,14 +314,215 @@ function renderPageExplanations() {
 }
 
 /**
- * Attaches click handlers for on-demand "Explain Page", "Regenerate", and retry actions.
+ * Asynchronously requests, formats, and renders the AI walkthrough explanation for a given page.
+ */
+async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFilename, isRegenerate = false) {
+    if (!pageNum || !storedFilename) return;
+
+    const accordion = document.getElementById(`page-item-${pageNum}`);
+    if (!accordion) return;
+
+    // Prevent duplicate concurrent requests for the same page
+    if (accordion.getAttribute("data-loading") === "true") return;
+
+    const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
+    const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
+    const loading = document.getElementById(`page-loading-${pageNum}`);
+    const badge = document.getElementById(`page-badge-${pageNum}`);
+    const errorBox = document.getElementById(`page-error-${pageNum}`);
+
+    // If not regenerating and content is already rendered, ensure visible and exit
+    if (!isRegenerate && textContainer && textContainer.getAttribute("data-rendered") === "true") {
+        if (wrap) wrap.style.display = "block";
+        return;
+    }
+
+    accordion.setAttribute("data-loading", "true");
+    if (errorBox) errorBox.style.display = "none";
+    if (loading) loading.style.display = "flex";
+    if (wrap && isRegenerate) wrap.style.opacity = "0.5";
+
+    try {
+        let csrfToken = getCSRFToken();
+
+        const requestPayload = {
+            csrf_token: csrfToken,
+            stored_filename: storedFilename,
+            original_filename: originalFilename || storedFilename,
+            page_number: pageNum
+        };
+        if (isRegenerate) {
+            requestPayload.regenerate = true;
+        }
+
+        const performExplainRequest = async (tokenToUse) => {
+            requestPayload.csrf_token = tokenToUse;
+            return await fetch("/explain-page", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-CSRFToken": tokenToUse,
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Accept": "application/json"
+                },
+                body: JSON.stringify(requestPayload)
+            });
+        };
+
+        let response = await performExplainRequest(csrfToken);
+
+        // Handle token expiration: attempt automatic CSRF token refresh and single retry
+        if (response.status === 400) {
+            let peekData = null;
+            const contentType = response.headers.get("content-type") || "";
+            if (contentType.includes("application/json")) {
+                try {
+                    peekData = await response.clone().json();
+                } catch (_) {}
+            }
+            if (!contentType.includes("application/json") || peekData?.csrf_expired || (peekData?.error && peekData.error.toLowerCase().includes("csrf"))) {
+                const freshToken = await refreshCSRFToken();
+                if (freshToken) {
+                    csrfToken = freshToken;
+                    response = await performExplainRequest(freshToken);
+                }
+            }
+        }
+
+        let data;
+        const finalContentType = response.headers.get("content-type") || "";
+        if (finalContentType.includes("application/json")) {
+            data = await response.json();
+        } else {
+            const textResponse = await response.text();
+            console.warn("Unexpected non-JSON response from /explain-page:", textResponse.slice(0, 150));
+            throw new Error(response.status === 400 ? "Security token expired. Please refresh the page." : "Server returned an invalid response.");
+        }
+
+        if (response.ok && data.success && data.explanation) {
+            if (textContainer) {
+                const cleanHtml = formatMarkdownToSafeHtml(data.explanation);
+                textContainer.innerHTML = cleanHtml;
+                textContainer.setAttribute("data-rendered", "true");
+
+                applyMathRendering(textContainer);
+                enhanceDocumentSections(textContainer);
+                bindCitationPills();
+
+                const h1 = textContainer.querySelector("h1, h2");
+                const headingEl = document.getElementById(`page-heading-${pageNum}`);
+                if (h1 && headingEl) {
+                    headingEl.textContent = h1.textContent.trim();
+                }
+            }
+
+            if (wrap) {
+                wrap.style.display = "block";
+                wrap.style.opacity = "1";
+            }
+
+            if (errorBox) {
+                errorBox.style.display = "none";
+            }
+
+            if (badge) {
+                badge.style.display = "inline-flex";
+            }
+        } else {
+            const errMsg = data.error || "Failed to generate explanation for this page.";
+            if (errorBox) {
+                const msgEl = errorBox.querySelector(".error-msg");
+                if (msgEl) msgEl.textContent = errMsg;
+                errorBox.style.display = "flex";
+            } else {
+                alert(errMsg);
+            }
+        }
+    } catch (err) {
+        console.error("Page explanation request failed:", err);
+        const errMsg = err && err.message && !err.message.includes("fetch") && !err.message.includes("JSON")
+            ? err.message
+            : "An error occurred while communicating with the server. Please check your connection or refresh the page.";
+        if (errorBox) {
+            const msgEl = errorBox.querySelector(".error-msg");
+            if (msgEl) msgEl.textContent = errMsg;
+            errorBox.style.display = "flex";
+        } else {
+            alert(errMsg);
+        }
+    } finally {
+        if (loading) loading.style.display = "none";
+        if (wrap) wrap.style.opacity = "1";
+        accordion.removeAttribute("data-loading");
+    }
+}
+
+/**
+ * Automatically triggers page walkthrough explanation when an accordion dropdown is opened,
+ * and attaches handlers for retry and regeneration buttons.
  */
 function bindPageExplanationActions() {
-    document.querySelectorAll(".btn-explain-page, .btn-refresh-explanation, .btn-retry-explanation").forEach(btn => {
+    document.querySelectorAll("details.page-accordion").forEach(accordion => {
+        if (accordion.getAttribute("data-auto-explain-bound") === "true") return;
+        accordion.setAttribute("data-auto-explain-bound", "true");
+
+        const triggerAutoExplain = () => {
+            if (!accordion.open) return;
+
+            const pageNum = accordion.getAttribute("data-page");
+            const storedFilename = accordion.getAttribute("data-stored");
+            const originalFilename = accordion.getAttribute("data-original") || storedFilename;
+            const hasText = accordion.getAttribute("data-has-text") !== "false";
+
+            if (!hasText) return;
+
+            const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
+            if (textContainer && textContainer.getAttribute("data-rendered") === "true") {
+                const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
+                if (wrap) wrap.style.display = "block";
+                return;
+            }
+
+            // If raw markdown is already loaded from server cache, render it
+            const rawElement = textContainer ? textContainer.querySelector(".page-explanation-raw") : null;
+            if (rawElement && (rawElement.textContent || "").trim()) {
+                const cleanHtml = formatMarkdownToSafeHtml(rawElement.textContent.trim());
+                textContainer.innerHTML = cleanHtml;
+                textContainer.setAttribute("data-rendered", "true");
+                applyMathRendering(textContainer);
+                enhanceDocumentSections(textContainer);
+                bindCitationPills();
+                const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
+                if (wrap) wrap.style.display = "block";
+                const badge = document.getElementById(`page-badge-${pageNum}`);
+                if (badge) badge.style.display = "inline-flex";
+
+                const h1 = textContainer.querySelector("h1, h2");
+                const headingEl = document.getElementById(`page-heading-${pageNum}`);
+                if (h1 && headingEl) {
+                    headingEl.textContent = h1.textContent.trim();
+                }
+                return;
+            }
+
+            // Otherwise, fetch on-demand directly upon expanding the dropdown
+            fetchAndRenderPageExplanation(pageNum, storedFilename, originalFilename, false);
+        };
+
+        accordion.addEventListener("toggle", triggerAutoExplain);
+
+        // If the accordion was already open on initial page load (e.g. Page 1 for short docs), trigger immediately
+        if (accordion.open) {
+            triggerAutoExplain();
+        }
+    });
+
+    // Attach click handlers for inline retry and regenerate actions
+    document.querySelectorAll(".btn-refresh-explanation, .btn-retry-explanation").forEach(btn => {
         if (btn.getAttribute("data-bound") === "true") return;
         btn.setAttribute("data-bound", "true");
 
-        btn.addEventListener("click", async (e) => {
+        btn.addEventListener("click", (e) => {
             e.preventDefault();
             e.stopPropagation();
 
@@ -326,150 +531,7 @@ function bindPageExplanationActions() {
             const originalFilename = btn.getAttribute("data-original") || storedFilename;
             const isRegenerate = btn.classList.contains("btn-refresh-explanation") || btn.textContent.toLowerCase().includes("regenerate");
 
-            if (!pageNum || !storedFilename) return;
-
-            const accordion = document.getElementById(`page-item-${pageNum}`);
-            if (accordion) accordion.open = true;
-
-            const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
-            const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
-            const loading = document.getElementById(`page-loading-${pageNum}`);
-            const badge = document.getElementById(`page-badge-${pageNum}`);
-            const unexplained = document.getElementById(`page-unexplained-${pageNum}`);
-            const errorBox = document.getElementById(`page-error-${pageNum}`);
-
-            if (errorBox) errorBox.style.display = "none";
-            if (loading) loading.style.display = "flex";
-            if (wrap && isRegenerate) wrap.style.opacity = "0.5";
-            btn.disabled = true;
-
-            try {
-                let csrfToken = getCSRFToken();
-
-                const requestPayload = {
-                    csrf_token: csrfToken,
-                    stored_filename: storedFilename,
-                    original_filename: originalFilename,
-                    page_number: pageNum
-                };
-                if (isRegenerate) {
-                    requestPayload.regenerate = true;
-                }
-
-                // Helper to perform the explain fetch with headers and body
-                const performExplainRequest = async (tokenToUse) => {
-                    requestPayload.csrf_token = tokenToUse;
-                    return await fetch("/explain-page", {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json",
-                            "X-CSRFToken": tokenToUse,
-                            "X-Requested-With": "XMLHttpRequest",
-                            "Accept": "application/json"
-                        },
-                        body: JSON.stringify(requestPayload)
-                    });
-                };
-
-                let response = await performExplainRequest(csrfToken);
-
-                // Handle token expiration: attempt automatic CSRF token refresh and single retry
-                if (response.status === 400) {
-                    let peekData = null;
-                    const contentType = response.headers.get("content-type") || "";
-                    if (contentType.includes("application/json")) {
-                        try {
-                            peekData = await response.clone().json();
-                        } catch (_) {}
-                    }
-                    if (!contentType.includes("application/json") || peekData?.csrf_expired || (peekData?.error && peekData.error.toLowerCase().includes("csrf"))) {
-                        const freshToken = await refreshCSRFToken();
-                        if (freshToken) {
-                            csrfToken = freshToken;
-                            response = await performExplainRequest(freshToken);
-                        }
-                    }
-                }
-
-                let data;
-                const finalContentType = response.headers.get("content-type") || "";
-                if (finalContentType.includes("application/json")) {
-                    data = await response.json();
-                } else {
-                    const textResponse = await response.text();
-                    console.warn("Unexpected non-JSON response from /explain-page:", textResponse.slice(0, 150));
-                    throw new Error(response.status === 400 ? "Security token expired. Please refresh the page." : "Server returned an invalid response.");
-                }
-
-                if (response.ok && data.success && data.explanation) {
-                    if (textContainer) {
-                        const cleanHtml = formatMarkdownToSafeHtml(data.explanation);
-                        textContainer.innerHTML = cleanHtml;
-                        textContainer.setAttribute("data-rendered", "true");
-
-                        applyMathRendering(textContainer);
-                        enhanceDocumentSections(textContainer);
-                        bindCitationPills();
-
-                        const h1 = textContainer.querySelector("h1, h2");
-                        const headingEl = document.getElementById(`page-heading-${pageNum}`);
-                        if (h1 && headingEl) {
-                            headingEl.textContent = h1.textContent.trim();
-                        }
-                    }
-
-                    if (wrap) {
-                        wrap.style.display = "block";
-                        wrap.style.opacity = "1";
-                    }
-
-                    if (unexplained) {
-                        unexplained.style.display = "none";
-                    }
-
-                    if (errorBox) {
-                        errorBox.style.display = "none";
-                    }
-
-                    if (badge) {
-                        badge.style.display = "inline-flex";
-                    }
-
-                    // Update action buttons for this page
-                    if (accordion) {
-                        accordion.querySelectorAll(".btn-explain-page").forEach(b => {
-                            b.textContent = "Regenerate Explanation";
-                        });
-                    }
-                } else {
-                    const errMsg = data.error || "Failed to generate explanation for this page.";
-                    if (errorBox) {
-                        const msgEl = errorBox.querySelector(".error-msg");
-                        if (msgEl) msgEl.textContent = errMsg;
-                        errorBox.style.display = "flex";
-                        bindPageExplanationActions();
-                    } else {
-                        alert(errMsg);
-                    }
-                }
-            } catch (err) {
-                console.error("Page explanation request failed:", err);
-                const errMsg = err && err.message && !err.message.includes("fetch") && !err.message.includes("JSON")
-                    ? err.message
-                    : "An error occurred while communicating with the server. Please check your connection or refresh the page.";
-                if (errorBox) {
-                    const msgEl = errorBox.querySelector(".error-msg");
-                    if (msgEl) msgEl.textContent = errMsg;
-                    errorBox.style.display = "flex";
-                    bindPageExplanationActions();
-                } else {
-                    alert(errMsg);
-                }
-            } finally {
-                if (loading) loading.style.display = "none";
-                if (wrap) wrap.style.opacity = "1";
-                btn.disabled = false;
-            }
+            fetchAndRenderPageExplanation(pageNum, storedFilename, originalFilename, isRegenerate);
         });
     });
 }
@@ -704,7 +766,518 @@ function wrapFallbackMath(container) {
     });
 }
 
+/**
+ * Initializes interactive navigation elements: user profile dropdown and mobile drawer toggle.
+ */
+function initNavbar() {
+    const userBtn = document.getElementById("nav-user-btn");
+    const userDropdown = document.getElementById("nav-user-dropdown");
+    const mobileToggle = document.getElementById("nav-mobile-toggle");
+    const mobileMenu = document.getElementById("nav-mobile-menu");
+
+    if (userBtn && userDropdown) {
+        userBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const isOpen = userDropdown.classList.contains("open");
+            if (isOpen) {
+                userDropdown.classList.remove("open");
+                userBtn.setAttribute("aria-expanded", "false");
+            } else {
+                userDropdown.classList.add("open");
+                userBtn.setAttribute("aria-expanded", "true");
+            }
+        });
+
+        // Close dropdown when clicking outside
+        document.addEventListener("click", (e) => {
+            if (!userDropdown.contains(e.target)) {
+                userDropdown.classList.remove("open");
+                userBtn.setAttribute("aria-expanded", "false");
+            }
+        });
+
+        // Close dropdown on Escape key
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape" && userDropdown.classList.contains("open")) {
+                userDropdown.classList.remove("open");
+                userBtn.setAttribute("aria-expanded", "false");
+                userBtn.focus();
+            }
+        });
+    }
+
+    if (mobileToggle && mobileMenu) {
+        mobileToggle.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const isOpen = mobileMenu.classList.contains("open");
+            if (isOpen) {
+                mobileMenu.classList.remove("open");
+                mobileToggle.classList.remove("active");
+                mobileToggle.setAttribute("aria-expanded", "false");
+            } else {
+                mobileMenu.classList.add("open");
+                mobileToggle.classList.add("active");
+                mobileToggle.setAttribute("aria-expanded", "true");
+            }
+        });
+
+        // Close mobile drawer when clicking outside
+        document.addEventListener("click", (e) => {
+            if (!mobileMenu.contains(e.target) && !mobileToggle.contains(e.target)) {
+                mobileMenu.classList.remove("open");
+                mobileToggle.classList.remove("active");
+                mobileToggle.setAttribute("aria-expanded", "false");
+            }
+        });
+
+        // Automatically close mobile menu if resized to desktop breakpoint
+        window.addEventListener("resize", () => {
+            if (window.innerWidth > 768 && mobileMenu.classList.contains("open")) {
+                mobileMenu.classList.remove("open");
+                mobileToggle.classList.remove("active");
+                mobileToggle.setAttribute("aria-expanded", "false");
+            }
+        });
+    }
+}
+
+/**
+ * Initializes light/dark theme toggle buttons and synchronizes with localStorage and documentElement.
+ */
+function initThemeToggle() {
+    const toggleBtns = document.querySelectorAll(".btn-theme-toggle");
+
+    const getSavedTheme = () => {
+        try {
+            return localStorage.getItem("docusense_theme");
+        } catch (_) {
+            return null;
+        }
+    };
+
+    const resolveInitialTheme = () => {
+        const attrTheme = document.documentElement.getAttribute("data-theme");
+        if (attrTheme === "dark" || attrTheme === "light") return attrTheme;
+        const saved = getSavedTheme();
+        if (saved === "dark" || saved === "light") return saved;
+        const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        return prefersDark ? "dark" : "light";
+    };
+
+    const applyTheme = (theme) => {
+        document.documentElement.setAttribute("data-theme", theme);
+        const label = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
+        toggleBtns.forEach(btn => btn.setAttribute("aria-label", label));
+    };
+
+    // Ensure theme and button labels are synced on DOMContentLoaded even if head script was deferred/skipped
+    applyTheme(resolveInitialTheme());
+
+    toggleBtns.forEach(toggleBtn => {
+        if (toggleBtn.getAttribute("data-theme-bound") === "true") return;
+        toggleBtn.setAttribute("data-theme-bound", "true");
+
+        toggleBtn.addEventListener("click", () => {
+            const currentTheme = document.documentElement.getAttribute("data-theme") || "light";
+            const nextTheme = currentTheme === "dark" ? "light" : "dark";
+            applyTheme(nextTheme);
+            try {
+                localStorage.setItem("docusense_theme", nextTheme);
+            } catch (_) {}
+            toggleBtn.classList.remove("is-toggling");
+            void toggleBtn.offsetWidth;
+            toggleBtn.classList.add("is-toggling");
+            setTimeout(() => toggleBtn.classList.remove("is-toggling"), 480);
+        });
+    });
+
+    // Follow OS theme changes dynamically when the user has not set an explicit preference
+    if (window.matchMedia) {
+        const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
+        const handleSystemChange = (e) => {
+            if (!getSavedTheme()) {
+                applyTheme(e.matches ? "dark" : "light");
+            }
+        };
+        if (typeof mediaQuery.addEventListener === "function") {
+            mediaQuery.addEventListener("change", handleSystemChange);
+        }
+    }
+}
+
+/**
+ * Initializes the drag-and-drop PDF upload dropzone, browse trigger, file previews, and clear action.
+ */
+function initUploadDropzone() {
+    const dropzone = document.getElementById("upload-dropzone");
+    const fileInput = document.getElementById("pdf_file");
+    const browseBtn = document.getElementById("btn-browse-file");
+    const defaultContent = document.getElementById("dropzone-content-default");
+    const selectedBar = document.getElementById("file-selected-bar");
+    const selectedName = document.getElementById("file-selected-name");
+    const selectedSize = document.getElementById("file-selected-size");
+    const clearBtn = document.getElementById("btn-clear-file");
+    const uploadForm = document.getElementById("upload-form");
+    const submitBtn = document.getElementById("upload-submit-btn");
+    const loadingState = document.getElementById("upload-loading-state");
+
+    if (!dropzone || !fileInput) return;
+
+    const formatBytes = (bytes) => {
+        if (!bytes || bytes === 0) return "0 Bytes";
+        const k = 1024;
+        const sizes = ["Bytes", "KB", "MB", "GB"];
+        const i = Math.floor(Math.log(bytes) / Math.log(k));
+        return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+    };
+
+    const updateDisplay = (file) => {
+        if (!file) {
+            if (defaultContent) defaultContent.style.display = "block";
+            if (selectedBar) selectedBar.style.display = "none";
+            return;
+        }
+
+        // Validate PDF extension or MIME type
+        const isPdf = file.name.toLowerCase().endsWith(".pdf") || file.type === "application/pdf";
+        if (!isPdf) {
+            alert("Please select a valid PDF document (.pdf).");
+            fileInput.value = "";
+            return;
+        }
+
+        if (selectedName) selectedName.textContent = file.name;
+        if (selectedSize) selectedSize.textContent = `(${formatBytes(file.size)})`;
+        if (defaultContent) defaultContent.style.display = "none";
+        if (selectedBar) selectedBar.style.display = "flex";
+    };
+
+    // Drag and Drop event bindings
+    ["dragenter", "dragover"].forEach(eventName => {
+        dropzone.addEventListener(eventName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropzone.classList.add("dragover");
+        });
+    });
+
+    ["dragleave", "dragend"].forEach(eventName => {
+        dropzone.addEventListener(eventName, (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropzone.classList.remove("dragover");
+        });
+    });
+
+    dropzone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove("dragover");
+
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            const file = e.dataTransfer.files[0];
+            fileInput.files = e.dataTransfer.files;
+            updateDisplay(file);
+        }
+    });
+
+    // Browse button click triggers hidden file input
+    if (browseBtn) {
+        browseBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            fileInput.click();
+        });
+    }
+
+    // Direct dropzone click triggers file dialog if default content is visible
+    dropzone.addEventListener("click", (e) => {
+        if (e.target !== clearBtn && !clearBtn?.contains(e.target)) {
+            fileInput.click();
+        }
+    });
+
+    // File input change handler
+    fileInput.addEventListener("change", () => {
+        if (fileInput.files && fileInput.files.length > 0) {
+            updateDisplay(fileInput.files[0]);
+        } else {
+            updateDisplay(null);
+        }
+    });
+
+    // Clear file button
+    if (clearBtn) {
+        clearBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            fileInput.value = "";
+            updateDisplay(null);
+        });
+    }
+
+    // Form submit loading feedback
+    if (uploadForm && submitBtn) {
+        uploadForm.addEventListener("submit", (e) => {
+            if (!fileInput.files || fileInput.files.length === 0) {
+                return;
+            }
+            submitBtn.disabled = true;
+            submitBtn.classList.add("btn-disabled");
+            submitBtn.innerHTML = `
+                <div class="spinner" style="width: 16px; height: 16px; border-width: 2px;"></div>
+                <span>Analyzing & Indexing PDF...</span>
+            `;
+            if (loadingState) {
+                loadingState.style.display = "flex";
+            }
+        });
+    }
+}
+
+/**
+ * Initializes password visibility toggles on auth forms.
+ */
+function initPasswordToggles() {
+    document.querySelectorAll(".btn-toggle-password").forEach(btn => {
+        if (btn.getAttribute("data-bound") === "true") return;
+        btn.setAttribute("data-bound", "true");
+
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+
+            const container = btn.closest(".input-with-icon");
+            if (!container) return;
+
+            const input = container.querySelector("input");
+            if (!input) return;
+
+            const showIcon = btn.querySelector(".icon-eye-show");
+            const hideIcon = btn.querySelector(".icon-eye-hide");
+
+            if (input.type === "password") {
+                input.type = "text";
+                if (showIcon) showIcon.style.display = "none";
+                if (hideIcon) hideIcon.style.display = "inline";
+                btn.setAttribute("aria-label", "Hide password");
+            } else {
+                input.type = "password";
+                if (showIcon) showIcon.style.display = "inline";
+                if (hideIcon) hideIcon.style.display = "none";
+                btn.setAttribute("aria-label", "Show password");
+            }
+            btn.classList.remove("is-toggled");
+            void btn.offsetWidth;
+            btn.classList.add("is-toggled");
+            setTimeout(() => btn.classList.remove("is-toggled"), 300);
+            input.focus();
+        });
+    });
+}
+
+/**
+ * Initializes subtle interactive polish for authentication cards:
+ * - Pointer-tracked radial spotlight
+ * - Submit button loading animation (restored on bfcache pageshow)
+ * - Live minimum password length feedback
+ */
+function initAuthInteractions() {
+    const simpleCards = document.querySelectorAll(".auth-simple-card");
+    simpleCards.forEach(card => {
+        card.addEventListener("pointermove", (e) => {
+            const rect = card.getBoundingClientRect();
+            const x = ((e.clientX - rect.left) / rect.width) * 100;
+            const y = ((e.clientY - rect.top) / rect.height) * 100;
+            card.style.setProperty("--mx", `${x.toFixed(1)}%`);
+            card.style.setProperty("--my", `${y.toFixed(1)}%`);
+        });
+    });
+
+    const authForms = document.querySelectorAll(".auth-simple-card form, .auth-card form");
+    authForms.forEach(form => {
+        const submitBtn = form.querySelector(".btn-submit");
+        if (!submitBtn) return;
+
+        const textSpan = submitBtn.querySelector(".btn-submit-text");
+        if (textSpan && !submitBtn.getAttribute("data-original-text")) {
+            submitBtn.setAttribute("data-original-text", textSpan.textContent.trim());
+        }
+
+        form.addEventListener("submit", () => {
+            submitBtn.classList.add("is-loading");
+            const loadingText = submitBtn.getAttribute("data-loading-text");
+            if (textSpan && loadingText) {
+                textSpan.textContent = loadingText;
+            }
+        });
+    });
+
+    window.addEventListener("pageshow", () => {
+        document.querySelectorAll(".btn-submit.is-loading").forEach(btn => {
+            btn.classList.remove("is-loading");
+            const textSpan = btn.querySelector(".btn-submit-text");
+            const originalText = btn.getAttribute("data-original-text");
+            if (textSpan && originalText) {
+                textSpan.textContent = originalText;
+            }
+        });
+    });
+
+    const passwordHint = document.querySelector(".auth-password-hint");
+    if (passwordHint) {
+        const minLen = parseInt(passwordHint.getAttribute("data-min-length") || "12", 10);
+        const passwordInput = passwordHint.closest(".form-group")?.querySelector("input[type='password'], input[name='password']");
+        if (passwordInput) {
+            const updateHint = () => {
+                const len = passwordInput.value.length;
+                if (len >= minLen) {
+                    passwordHint.classList.add("is-valid");
+                    passwordHint.textContent = `Password length met (${len}/${minLen}+ characters).`;
+                } else {
+                    passwordHint.classList.remove("is-valid");
+                    passwordHint.textContent = `Must be at least ${minLen} characters long.`;
+                }
+            };
+            passwordInput.addEventListener("input", updateHint);
+        }
+    }
+}
+
+/**
+ * Initializes quick suggested prompt chips on the Q&A panel.
+ */
+function initPromptChips() {
+    document.querySelectorAll(".btn-prompt-chip").forEach(chip => {
+        if (chip.getAttribute("data-bound") === "true") return;
+        chip.setAttribute("data-bound", "true");
+
+        chip.addEventListener("click", (e) => {
+            e.preventDefault();
+            const prompt = chip.getAttribute("data-prompt");
+            const qaInput = document.getElementById("qa-input-field");
+            if (qaInput && prompt) {
+                qaInput.value = prompt;
+                qaInput.focus();
+                qaInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+        });
+    });
+}
+
+/**
+ * Initializes the copy summary to clipboard action button.
+ */
+function initCopySummary() {
+    const copyBtn = document.getElementById("btn-copy-summary-top");
+    if (!copyBtn) return;
+
+    copyBtn.addEventListener("click", async () => {
+        const rawEl = document.getElementById("summary-raw-content");
+        const formattedEl = document.getElementById("formatted-summary");
+        const textToCopy = (rawEl && rawEl.textContent.trim()) ? rawEl.textContent.trim() : (formattedEl ? formattedEl.innerText.trim() : "");
+
+        if (!textToCopy) return;
+
+        try {
+            await navigator.clipboard.writeText(textToCopy);
+            const originalHtml = copyBtn.innerHTML;
+            copyBtn.innerHTML = `
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--color-success);" aria-hidden="true">
+                    <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+                <span style="color: var(--color-success);">Copied!</span>
+            `;
+            setTimeout(() => {
+                copyBtn.innerHTML = originalHtml;
+            }, 2000);
+        } catch (err) {
+            console.warn("Could not copy summary to clipboard:", err);
+        }
+    });
+}
+
+/**
+ * Initializes live search filtering on the history documents table.
+ */
+function initHistorySearch() {
+    const searchInput = document.getElementById("history-search-input");
+    if (!searchInput) return;
+
+    searchInput.addEventListener("input", () => {
+        const query = searchInput.value.toLowerCase().trim();
+        const rows = document.querySelectorAll(".history-row");
+        const emptyState = document.getElementById("search-empty-state");
+        let visibleCount = 0;
+
+        rows.forEach(row => {
+            const filename = (row.getAttribute("data-filename") || "").toLowerCase();
+            if (!query || filename.includes(query)) {
+                row.style.display = "";
+                visibleCount++;
+            } else {
+                row.style.display = "none";
+            }
+        });
+
+        if (emptyState) {
+            emptyState.style.display = (visibleCount === 0 && rows.length > 0) ? "block" : "none";
+        }
+    });
+}
+
+/**
+ * Animates numeric stat counters on the document analysis overview card.
+ */
+function initStatCountUp() {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    document.querySelectorAll(".meta-stat-num").forEach(el => {
+        const raw = el.textContent.trim();
+        if (!/^\d+$/.test(raw)) return;
+        const target = parseInt(raw, 10);
+        if (target <= 0) return;
+
+        const duration = 480;
+        const start = performance.now();
+        const step = (now) => {
+            const progress = Math.min(1, (now - start) / duration);
+            const eased = 1 - Math.pow(1 - progress, 3);
+            el.textContent = String(Math.round(target * eased));
+            if (progress < 1) {
+                requestAnimationFrame(step);
+            } else {
+                el.textContent = raw;
+            }
+        };
+        el.textContent = "0";
+        requestAnimationFrame(step);
+    });
+}
+
+/**
+ * Applies smooth incremental stagger delays to history rows and Q&A turns.
+ */
+function initStaggeredLists() {
+    document.querySelectorAll(".history-row").forEach((row, idx) => {
+        row.style.animationDelay = `${Math.min(idx, 12) * 0.04}s`;
+    });
+    document.querySelectorAll(".qa-turn-card").forEach((card, idx) => {
+        card.style.animationDelay = `${Math.min(idx, 8) * 0.05}s`;
+    });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+    // 0. Initialize interactive UI components
+    initNavbar();
+    initThemeToggle();
+    initUploadDropzone();
+    initPasswordToggles();
+    initAuthInteractions();
+    initPromptChips();
+    initCopySummary();
+    initHistorySearch();
+    initStatCountUp();
+    initStaggeredLists();
+
     // 1. Initial Markdown, LaTeX, and page walkthrough rendering on DOM ready
     renderAllContent();
     bindPageExplanationActions();
@@ -720,7 +1293,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (expandPagesBtn) {
         expandPagesBtn.addEventListener("click", () => {
-            document.querySelectorAll("details.page-accordion").forEach(d => d.open = true);
+            document.querySelectorAll("details.page-accordion").forEach(d => {
+                const wasOpen = d.open;
+                d.open = true;
+                if (!wasOpen) {
+                    d.dispatchEvent(new Event("toggle"));
+                }
+            });
         });
     }
 

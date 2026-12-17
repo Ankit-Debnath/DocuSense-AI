@@ -8,10 +8,13 @@ Features bounded text condensation, structured latency logging, and robust error
 import html
 import json
 import logging
+import os
 import random
 import re
 import sys
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from flask import current_app
 
@@ -51,6 +54,14 @@ DEFAULT_MAX_RETRIES = 1         # 1 retry = 2 attempts total (initial attempt + 
 DEFAULT_INITIAL_DELAY = 1.0     # Initial backoff delay in seconds
 DEFAULT_MAX_DELAY = 4.0         # Maximum backoff delay in seconds
 DEFAULT_BACKOFF_FACTOR = 2.0    # Exponential backoff factor
+
+# Ordered fallback models when the primary model experiences 503 high demand or 429 bursts
+FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash",
+)
 
 
 def _default_sleep(seconds: float) -> None:
@@ -288,6 +299,81 @@ def _execute_with_retry(
             effective_sleep(delay)
 
 
+def _should_try_fallback_model(exc: Exception) -> bool:
+    """
+    Determines whether failing on a primary model warrants probing alternative
+    Gemini models (e.g., 503 high demand, 429 burst/model quota, or 404 model unavailable).
+    Never falls back on programming errors or invalid API credentials.
+    """
+    retryable, category, _ = _classify_exception(exc)
+    if retryable:
+        return True
+    if category == "quota_exhausted":
+        return True
+    code = getattr(exc, "code", None)
+    err_str = str(exc).lower()
+    if code == 404 or "not_found" in err_str or ("model" in err_str and "not found" in err_str):
+        return True
+    return False
+
+
+def _generate_content_with_fallback(
+    active_client: Any,
+    primary_model: str,
+    contents: Any,
+    operation_label: str,
+    allow_fallback: bool,
+    gen_config: Optional[Any] = None,
+) -> Tuple[Any, str]:
+    """
+    Executes Gemini generate_content with bounded retries on the primary model,
+    then automatically falls back across FALLBACK_MODELS on model-specific demand
+    spikes (503) or capacity limits when allow_fallback is True.
+    """
+    call_kwargs: Dict[str, Any] = {"model": primary_model, "contents": contents}
+    if gen_config is not None:
+        call_kwargs["config"] = gen_config
+
+    try:
+        response = _execute_with_retry(
+            lambda: active_client.models.generate_content(**call_kwargs),
+            operation_name=f"{operation_label} ({primary_model})"
+        )
+        return response, primary_model
+    except Exception as primary_exc:
+        if not allow_fallback or not _should_try_fallback_model(primary_exc):
+            raise primary_exc
+
+        candidates = [m for m in FALLBACK_MODELS if m != primary_model]
+        for fallback_model in candidates:
+            logger.warning(
+                "[FALLBACK] Primary model '%s' failed for %s (%s). Retrying with fallback model '%s'...",
+                primary_model,
+                operation_label,
+                primary_exc,
+                fallback_model
+            )
+            call_kwargs["model"] = fallback_model
+            try:
+                response = _execute_with_retry(
+                    lambda: active_client.models.generate_content(**call_kwargs),
+                    operation_name=f"{operation_label} ({fallback_model} fallback)",
+                    max_retries=0
+                )
+                return response, fallback_model
+            except Exception as fallback_exc:
+                logger.warning(
+                    "[FALLBACK] Fallback model '%s' failed for %s (%s).",
+                    fallback_model,
+                    operation_label,
+                    fallback_exc
+                )
+                if not _should_try_fallback_model(fallback_exc):
+                    break
+
+        raise primary_exc
+
+
 def get_max_summary_characters() -> int:
     """
     Retrieves the maximum character budget for document summarization prompts.
@@ -300,7 +386,122 @@ def get_max_summary_characters() -> int:
     return DEFAULT_MAX_SUMMARY_CHARACTERS
 
 
-def _format_error_message(exception: Exception) -> str:
+_diagnostic_logger: Optional[logging.Logger] = None
+_diagnostic_lock = threading.Lock()
+
+
+def _redact_sensitive_info(text: Optional[str]) -> str:
+    """
+    Sanitizes string inputs by redacting known API keys, sensitive URL query parameters,
+    and common API key signature patterns (e.g., AIza..., AQ....).
+    """
+    if not text:
+        return ""
+    redacted = str(text)
+
+    # 1. Redact actively configured Gemini API key if present
+    try:
+        from ai.llm_client import get_api_key
+        active_key = get_api_key()
+        if active_key and len(active_key) > 5:
+            redacted = redacted.replace(active_key, "[REDACTED]")
+    except Exception:
+        pass
+
+    # 2. Redact query parameters (e.g., key=..., api_key=..., token=..., secret=...)
+    redacted = re.sub(
+        r'(?i)(key|api_key|apikey|token|auth_token|secret|password)=([^&\s\'",;]+)',
+        r'\1=[REDACTED]',
+        redacted
+    )
+
+    # 3. Redact common Google AI Studio / Gemini API key patterns
+    redacted = re.sub(r'AIza[0-9A-Za-z\-_]{30,45}', '[REDACTED]', redacted)
+    redacted = re.sub(r'AQ\.[0-9A-Za-z\-_]{25,}', '[REDACTED]', redacted)
+
+    return redacted
+
+
+def _get_diagnostic_logger(log_dir: Optional[str] = None) -> logging.Logger:
+    """
+    Initializes and returns a dedicated RotatingFileHandler logger for Gemini diagnostics.
+    Ensures the instance directory exists, limits log file size to 5 MB with 3 backups,
+    and prevents duplicate handler attachment.
+    """
+    global _diagnostic_logger
+    with _diagnostic_lock:
+        diag_logger = logging.getLogger("pdf_analyzer.gemini_diagnostic")
+        diag_logger.setLevel(logging.ERROR)
+        diag_logger.propagate = False
+
+        from logging.handlers import RotatingFileHandler
+        has_rot_handler = any(isinstance(h, RotatingFileHandler) for h in diag_logger.handlers)
+
+        if not has_rot_handler:
+            target_dir = log_dir
+            if not target_dir:
+                try:
+                    if current_app and not current_app.config.get("TESTING"):
+                        target_dir = getattr(current_app, "instance_path", None) or current_app.config.get("INSTANCE_FOLDER")
+                except Exception:
+                    pass
+            if not target_dir:
+                base_dir = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+                target_dir = os.path.join(base_dir, "instance")
+
+            os.makedirs(target_dir, exist_ok=True)
+            log_file = os.path.join(target_dir, "gemini_error.log")
+
+            handler = RotatingFileHandler(
+                log_file,
+                maxBytes=5 * 1024 * 1024,  # 5 MB maximum size
+                backupCount=3,             # 3 rolling backup files
+                encoding="utf-8"
+            )
+            handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s"))
+            diag_logger.addHandler(handler)
+
+        _diagnostic_logger = diag_logger
+        return _diagnostic_logger
+
+
+def _log_gemini_diagnostic_error(operation: str, model: str, exc: Exception) -> None:
+    """
+    Safely logs detailed Gemini error diagnostics to instance/gemini_error.log
+    using a rotating file handler with sensitive credential redaction.
+    Never exposes raw API keys, secrets, or sensitive URL query parameters.
+    """
+    try:
+        diag_logger = _get_diagnostic_logger()
+        exc_type = type(exc).__name__
+        raw_exc_msg = str(exc)
+        clean_exc = _redact_sensitive_info(raw_exc_msg)
+        clean_op = _redact_sensitive_info(operation)
+        clean_model = _redact_sensitive_info(model)
+
+        diag_logger.error(
+            f"Operation: {clean_op} | Model: {clean_model} | Error: {exc_type}: {clean_exc}"
+        )
+    except Exception:
+        pass
+
+
+def _extract_provider_error_detail(exception: Exception) -> str:
+    """
+    Extracts a clean, human-readable provider error message from SDK exceptions
+    (such as google.genai.errors.APIError) without exposing raw Python dict reprs.
+    """
+    details = getattr(exception, "details", None)
+    if isinstance(details, dict):
+        err_obj = details.get("error", details)
+        if isinstance(err_obj, dict):
+            msg = err_obj.get("message")
+            if msg and str(msg).strip():
+                return str(msg).strip()
+    return str(exception).strip()
+
+
+def _format_error_message(exception: Exception, model_name: Optional[str] = None) -> str:
     """
     Translates low-level or SDK exceptions into user-friendly messages
     without leaking internal stack traces or credentials.
@@ -314,35 +515,50 @@ def _format_error_message(exception: Exception) -> str:
         if first_token.isdigit() and len(first_token) == 3:
             code = int(first_token)
 
-    # 1. Authentication / Permission errors
-    if code in (401, 403) or "api_key" in err_str or "unauthenticated" in err_str or "permission_denied" in err_str:
-        return "Invalid or missing Google Gemini API key. Please check your GEMINI_API_KEY in your .env file."
+    # Sanitize and extract brief error details for user transparency
+    raw_msg = _extract_provider_error_detail(exception)
+    raw_msg = _redact_sensitive_info(raw_msg)
+    if len(raw_msg) > 240:
+        raw_msg = raw_msg[:240].rstrip() + "..."
+    detail_suffix = f" [Details: {raw_msg}]" if raw_msg else ""
+
+    # 1. Authentication / Permission errors (including Google GenAI's 400 API key invalid response)
+    if (
+        code in (401, 403)
+        or "api_key" in err_str
+        or "api key" in err_str
+        or "key not valid" in err_str
+        or "unauthenticated" in err_str
+        or "permission_denied" in err_str
+    ):
+        return f"Invalid or missing Google Gemini API key. Please check your GEMINI_API_KEY in your .env file.{detail_suffix}"
 
     # 2. Model not found
-    if code == 404 or "not_found" in err_str or "model" in err_str:
-        return "The configured Gemini model was not found or is unavailable. Please check GEMINI_MODEL."
+    if code == 404 or "not_found" in err_str or ("model" in err_str and "not found" in err_str):
+        model_hint = f" ('{model_name}')" if model_name else ""
+        return f"The configured Gemini model{model_hint} was not found or is unavailable. Please check GEMINI_MODEL in your .env file.{detail_suffix}"
 
     # 3. Invalid argument / request configuration
     if code == 400 or "invalid_argument" in err_str:
-        return "Invalid request configuration for Google Gemini. Please check your parameters."
+        return f"Invalid request configuration for Google Gemini. Please check your parameters.{detail_suffix}"
 
     # 4. Confirmed quota exhaustion / billing
     if _is_permanent_quota_exhausted(exception, err_str):
-        return "Gemini API quota has been exhausted or billing is inactive for this project. Please check your Google AI Studio account."
+        return f"Gemini API quota has been exhausted or billing is inactive for this project. Please check your Google AI Studio account.{detail_suffix}"
 
     # 5. Temporary rate limit
     if code == 429 or "resource_exhausted" in err_str or "429" in err_str or "quota" in err_str:
-        return "Gemini API rate limit or quota exceeded. Please wait a moment and try again."
+        return f"Gemini API rate limit or quota exceeded. Please wait a moment and try again.{detail_suffix}"
 
     # 6. Temporary server errors (5xx)
     if (code and 500 <= code < 600) or any(k in err_str for k in ("500", "502", "503", "504", "server error", "service unavailable")):
-        return "Google Gemini service is temporarily unavailable after retrying. Please try again shortly."
+        return f"Google Gemini service is temporarily unavailable after retrying. Please try again shortly.{detail_suffix}"
 
     # 7. Network timeouts and connection errors
-    if any(k in err_str for k in ("deadline", "timeout", "timed out", "connection", "connect")):
-        return "Network timeout while communicating with Google Gemini. Please verify your connection."
+    if any(k in err_str for k in ("deadline", "timeout", "timed out", "connection", "connect", "getaddrinfo", "network", "socket")):
+        return f"Network timeout while communicating with Google Gemini. Please verify your connection.{detail_suffix}"
 
-    return "An error occurred while processing the request with Gemini. Please try again later."
+    return f"An error occurred while processing the request with Gemini. Please try again later.{detail_suffix}"
 
 
 def prepare_condensed_text(
@@ -556,12 +772,12 @@ Document Content:
     api_t0 = time.perf_counter()
     try:
         active_client = client or create_gemini_client()
-        response = _execute_with_retry(
-            lambda: active_client.models.generate_content(
-                model=resolved_model,
-                contents=prompt
-            ),
-            operation_name=f"Gemini Summarize ({resolved_model})"
+        response, resolved_model = _generate_content_with_fallback(
+            active_client=active_client,
+            primary_model=resolved_model,
+            contents=prompt,
+            operation_label="Gemini Summarize",
+            allow_fallback=(client is None),
         )
         api_ms = (time.perf_counter() - api_t0) * 1000
         total_ms = (time.perf_counter() - overall_t0) * 1000
@@ -589,20 +805,22 @@ Document Content:
         api_ms = (time.perf_counter() - api_t0) * 1000
         total_ms = (time.perf_counter() - overall_t0) * 1000
 
+        _log_gemini_diagnostic_error("summarize", resolved_model, exc)
         logger.warning(
-            "[PERF] Gemini Summarize Error | Model: %s | Pages: %d | Prep: %.2f ms | Gemini API: %.2f ms | Total: %.2f ms | Error: %s",
+            "[PERF] Gemini Summarize Error | Model: %s | Pages: %d | Prep: %.2f ms | Gemini API: %.2f ms | Total: %.2f ms | Error: %s (%s)",
             resolved_model,
             len(non_empty_pages),
             prep_ms,
             api_ms,
             total_ms,
-            type(exc).__name__
+            type(exc).__name__,
+            exc
         )
 
         return {
             "success": False,
             "summary": "",
-            "error": _format_error_message(exc),
+            "error": _format_error_message(exc, model_name=resolved_model),
             "model_used": resolved_model,
             "timing_ms": {"prep_ms": prep_ms, "api_ms": api_ms, "total_ms": total_ms}
         }
@@ -1371,13 +1589,13 @@ User Question:
                 temperature=0.2
             )
 
-        call_kwargs = {"model": resolved_model, "contents": prompt}
-        if gen_config is not None:
-            call_kwargs["config"] = gen_config
-
-        response = _execute_with_retry(
-            lambda: active_client.models.generate_content(**call_kwargs),
-            operation_name=f"Gemini QA ({resolved_model})"
+        response, resolved_model = _generate_content_with_fallback(
+            active_client=active_client,
+            primary_model=resolved_model,
+            contents=prompt,
+            operation_label="Gemini QA",
+            allow_fallback=(client is None),
+            gen_config=gen_config,
         )
         api_ms = (time.perf_counter() - api_t0) * 1000
         total_ms = (time.perf_counter() - overall_t0) * 1000
@@ -1543,13 +1761,15 @@ User Question:
         api_ms = (time.perf_counter() - api_t0) * 1000
         total_ms = (time.perf_counter() - overall_t0) * 1000
 
+        _log_gemini_diagnostic_error("qa", resolved_model, exc)
         logger.warning(
-            "[PERF] Gemini QA Error | Model: %s | Prep: %.2f ms | Gemini API: %.2f ms | Total: %.2f ms | Error: %s",
+            "[PERF] Gemini QA Error | Model: %s | Prep: %.2f ms | Gemini API: %.2f ms | Total: %.2f ms | Error: %s (%s)",
             resolved_model,
             prep_ms,
             api_ms,
             total_ms,
-            type(exc).__name__
+            type(exc).__name__,
+            exc
         )
 
         return {
@@ -1562,7 +1782,7 @@ User Question:
             "citation_status": "not_applicable",
             "citation_errors": [],
             "evidence_passages": evidence_passages if 'evidence_passages' in locals() else [],
-            "error": _format_error_message(exc),
+            "error": _format_error_message(exc, model_name=resolved_model),
             "model_used": resolved_model,
             "timing_ms": {"prep_ms": prep_ms, "api_ms": api_ms, "total_ms": total_ms},
             "retrieval_method": retrieval_method if 'retrieval_method' in locals() else "none"
@@ -1674,12 +1894,12 @@ Extracted Text from Page {page_number}:
     api_t0 = time.perf_counter()
     try:
         active_client = client or create_gemini_client()
-        response = _execute_with_retry(
-            lambda: active_client.models.generate_content(
-                model=resolved_model,
-                contents=prompt
-            ),
-            operation_name=f"Gemini Page Explain ({resolved_model}, p{page_number})"
+        response, resolved_model = _generate_content_with_fallback(
+            active_client=active_client,
+            primary_model=resolved_model,
+            contents=prompt,
+            operation_label=f"Gemini Page Explain (p{page_number})",
+            allow_fallback=(client is None),
         )
         api_ms = (time.perf_counter() - api_t0) * 1000
         total_ms = (time.perf_counter() - overall_t0) * 1000
@@ -1705,20 +1925,22 @@ Extracted Text from Page {page_number}:
         api_ms = (time.perf_counter() - api_t0) * 1000
         total_ms = (time.perf_counter() - overall_t0) * 1000
 
+        _log_gemini_diagnostic_error(f"explain_page_p{page_number}", resolved_model, exc)
         logger.warning(
-            "[PERF] Gemini Page Explain Error | Model: %s | Page: %d | API: %.2f ms | Total: %.2f ms | Error: %s",
+            "[PERF] Gemini Page Explain Error | Model: %s | Page: %d | API: %.2f ms | Total: %.2f ms | Error: %s (%s)",
             resolved_model,
             page_number,
             api_ms,
             total_ms,
-            type(exc).__name__
+            type(exc).__name__,
+            exc
         )
 
         return {
             "success": False,
             "page_number": page_number,
             "explanation": "",
-            "error": _format_error_message(exc),
+            "error": _format_error_message(exc, model_name=resolved_model),
             "model_used": resolved_model,
             "timing_ms": {"api_ms": api_ms, "total_ms": total_ms}
         }

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block title %}Resend Verification Email — DocuSense-AI (PDF Analyzer){% endblock %}
+
+{% block content %}
+<div class="auth-container">
+    <div class="auth-card">
+        <div class="auth-header">
+            <h1>Resend Verification</h1>
+            <p>Enter your registered email address to receive a fresh verification link</p>
+        </div>
+
+        <form method="POST" action="{{ url_for('auth.resend_verification') }}" novalidate>
+            {{ form.hidden_tag() }}
+
+            <div class="form-group">
+                {{ form.email.label(class="form-label") }}
+                <div class="input-with-icon">
+                    <span class="input-icon-prefix" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                            <polyline points="22,6 12,13 2,6"></polyline>
+                        </svg>
+                    </span>
+                    {{ form.email(class="form-control", placeholder="you@example.com", autocomplete="email", autofocus=true) }}
+                </div>
+                {% for error in form.email.errors %}
+                    <div class="form-error">{{ error }}</div>
+                {% endfor %}
+            </div>
+
+            {{ form.submit(class="btn-submit") }}
+        </form>
+
+        <div class="auth-footer">
+            <p>Back to <a href="{{ url_for('auth.signup') }}">Sign Up</a> &bull; <a href="{{ url_for('pdf.index') }}">Homepage</a></p>
+        </div>
+    </div>
+</div>
+{% endblock %}

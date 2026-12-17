@@ -56,9 +56,21 @@ class StorageConfigTestCase(unittest.TestCase):
         return buf.getvalue()
 
     def _get_csrf_token(self, client) -> str:
-        res = client.get("/")
-        m = re.search(r'name="csrf_token"\s+value="([^"]+)"', res.data.decode("utf-8"))
+        res = client.get("/csrf-token")
+        data = res.get_json(silent=True)
+        if data and "csrf_token" in data:
+            return data["csrf_token"]
+        res = client.get("/", follow_redirects=True)
+        m = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', res.data.decode("utf-8")) or re.search(r'name="csrf_token"[^>]*value="([^"]+)"', res.data.decode("utf-8"))
         return m.group(1) if m else ""
+
+    def _login_client(self, client, db_path, email="storage_test@example.com") -> int:
+        """Authenticates client on isolated test database."""
+        from database.models import create_user
+        uid = create_user(email, "Password1234!", db_path=db_path)
+        token = self._get_csrf_token(client)
+        client.post("/login", data={"email": email, "password": "Password1234!", "csrf_token": token}, follow_redirects=True)
+        return uid
 
     # =========================================================================
     # 1. DATABASE_PATH Configuration Tests
@@ -263,6 +275,7 @@ class StorageConfigTestCase(unittest.TestCase):
 
         app = create_app(CustomConfig)
         client = app.test_client()
+        self._login_client(client, ext_db)
 
         pdf_bytes = self._create_minimal_pdf()
         csrf_token = self._get_csrf_token(client)
@@ -295,6 +308,7 @@ class StorageConfigTestCase(unittest.TestCase):
 
         app = create_app(CustomConfig)
         client = app.test_client()
+        self._login_client(client, ext_db)
 
         pdf_bytes = self._create_minimal_pdf()
         csrf_token = self._get_csrf_token(client)
@@ -489,6 +503,7 @@ class StorageConfigTestCase(unittest.TestCase):
 
         app = create_app(CustomConfig)
         client = app.test_client()
+        uid = self._login_client(client, db_path)
 
         # Insert a document whose record points to an external file
         with app.app_context():
@@ -498,7 +513,8 @@ class StorageConfigTestCase(unittest.TestCase):
                 page_count=1,
                 character_count=50,
                 status="processed",
-                content_hash="mockhash123"
+                content_hash="mockhash123",
+                user_id=uid
             )
 
         # External sensitive file
