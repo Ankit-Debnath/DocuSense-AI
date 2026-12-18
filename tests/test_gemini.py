@@ -1440,8 +1440,8 @@ class GeminiRetryTestCase(unittest.TestCase):
 
         self.assertTrue(result["success"])
         self.assertEqual(result["summary"], mock_response.text)
-        self.assertEqual(result["model_used"], "gemini-2.5-flash-lite")
-        self.assertEqual(called_models, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"])
+        self.assertEqual(result["model_used"], "gemini-3.1-flash-lite")
+        self.assertEqual(called_models, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
 
     def test_format_error_message_extracts_clean_503_provider_message(self):
         """503 ServerError formatting extracts clean message without raw Python dict repr."""
@@ -1462,6 +1462,474 @@ class GeminiRetryTestCase(unittest.TestCase):
         self.assertIn("temporarily unavailable after retrying", formatted)
         self.assertIn("This model is currently experiencing high demand.", formatted)
         self.assertNotIn("{'error':", formatted)
+
+
+def _build_multipage_pdf_bytes(page_texts):
+    """Creates valid multi-page uncompressed PDF bytes with extractable text per page."""
+    writer = pypdf.PdfWriter()
+    for text in page_texts:
+        single_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+            b"/MediaBox [0 0 612 792] /Contents 5 0 R >> endobj\n"
+            b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+            b"5 0 obj << /Length " + str(len(text) + 32).encode("ascii") + b" >> stream\n"
+            b"BT /F1 12 Tf 100 700 Td (" + text.encode("ascii") + b") Tj ET\n"
+            b"endstream\nendobj\n"
+            b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+            b"0000000115 00000 n \n0000000262 00000 n \n0000000341 00000 n \n"
+            b"trailer << /Root 1 0 R /Size 6 >>\nstartxref\n420\n%%EOF"
+        )
+        reader = pypdf.PdfReader(io.BytesIO(single_pdf))
+        writer.add_page(reader.pages[0])
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+class PageExplainReliabilityTestCase(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.test_upload_dir = os.path.join(self.test_dir, "uploads")
+        self.test_instance_dir = os.path.join(self.test_dir, "instance")
+        self.test_db_path = os.path.join(self.test_instance_dir, "test.db")
+        self.explain_limit = (30, 600)
+
+        self._create_configured_app(self.explain_limit)
+
+    def _create_configured_app(self, explain_limit):
+        class CustomConfig(TestGeminiConfig):
+            UPLOAD_FOLDER = self.test_upload_dir
+            INSTANCE_FOLDER = self.test_instance_dir
+            DATABASE_PATH = self.test_db_path
+            GEMINI_MODEL = "gemini-3.5-flash-lite"
+            RATELIMIT_EXPLAIN = explain_limit
+
+        self.app = create_app(CustomConfig)
+        self.client = self.app.test_client()
+
+        from database.models import create_user, get_user_by_email
+        existing = get_user_by_email("explain_audit@example.com", db_path=self.test_db_path)
+        self.user_id = existing["id"] if existing else create_user(
+            "explain_audit@example.com",
+            "Password1234!",
+            is_admin=True,
+            db_path=self.test_db_path,
+        )
+        self._login_client(self.client)
+
+    def _login_client(self, client):
+        res = client.get("/csrf-token")
+        token = (res.get_json(silent=True) or {}).get("csrf_token", "")
+        client.post(
+            "/login",
+            data={"email": "explain_audit@example.com", "password": "Password1234!", "csrf_token": token},
+            follow_redirects=True,
+        )
+
+    def _get_csrf(self, client):
+        res = client.get("/csrf-token")
+        return (res.get_json(silent=True) or {}).get("csrf_token", "")
+
+    def tearDown(self):
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir)
+
+    def _register_multipage_doc(self, stored_filename, page_texts):
+        from database.models import insert_document
+        pdf_bytes = _build_multipage_pdf_bytes(page_texts)
+        pdf_path = os.path.join(self.test_upload_dir, stored_filename)
+        with open(pdf_path, "wb") as f:
+            f.write(pdf_bytes)
+        insert_document(
+            stored_filename,
+            stored_filename,
+            len(page_texts),
+            sum(len(t) for t in page_texts),
+            "processed",
+            user_id=self.user_id,
+            db_path=self.test_db_path,
+        )
+        return pdf_path
+
+    def test_failed_regeneration_preserves_previous_explanation(self):
+        """1. Failed regeneration must keep the previously cached explanation intact."""
+        from database.models import save_page_explanation, get_page_explanation
+
+        self._register_multipage_doc("regen_keep.pdf", ["Page One Content"])
+        save_page_explanation(
+            "regen_keep.pdf",
+            1,
+            "# Page 1\nExisting verified explanation.",
+            "gemini-3.5-flash-lite",
+            db_path=self.test_db_path,
+        )
+
+        token = self._get_csrf(self.client)
+        with patch("routes.pdf_routes.explain_page_content") as mock_explain:
+            mock_explain.return_value = {
+                "success": False,
+                "page_number": 1,
+                "explanation": "",
+                "error": "Google Gemini service is temporarily unavailable.",
+                "model_used": "gemini-3.5-flash-lite",
+                "timing_ms": {"api_ms": 50.0, "total_ms": 55.0},
+            }
+            res = self.client.post(
+                "/explain-page",
+                json={"stored_filename": "regen_keep.pdf", "page_number": 1, "regenerate": True},
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertFalse(data["success"])
+
+        cached = get_page_explanation("regen_keep.pdf", 1, db_path=self.test_db_path)
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["explanation"], "# Page 1\nExisting verified explanation.")
+
+    def test_concurrent_requests_for_same_page_invoke_gemini_once(self):
+        """2. Concurrent requests for the same uncached page coalesce under single-flight locking."""
+        import threading
+        import time as py_time
+
+        self._register_multipage_doc("single_flight.pdf", ["Concurrent Page One"])
+        client_a = self.app.test_client()
+        client_b = self.app.test_client()
+        self._login_client(client_a)
+        self._login_client(client_b)
+        token_a = self._get_csrf(client_a)
+        token_b = self._get_csrf(client_b)
+
+        call_lock = threading.Lock()
+        call_count = 0
+        started_event = threading.Event()
+        responses = []
+
+        def fake_explain(**kwargs):
+            nonlocal call_count
+            with call_lock:
+                call_count += 1
+            started_event.set()
+            py_time.sleep(0.15)
+            return {
+                "success": True,
+                "page_number": kwargs["page_number"],
+                "explanation": "# Page 1\nCoalesced single-flight result.",
+                "error": None,
+                "model_used": "gemini-3.5-flash-lite",
+                "timing_ms": {"api_ms": 150.0, "total_ms": 150.0},
+            }
+
+        def send_request(cli, tok):
+            res = cli.post(
+                "/explain-page",
+                json={"stored_filename": "single_flight.pdf", "page_number": 1},
+                headers={"X-CSRFToken": tok},
+            )
+            responses.append((res.status_code, res.get_json()))
+
+        with patch("routes.pdf_routes.explain_page_content", side_effect=fake_explain):
+            t1 = threading.Thread(target=send_request, args=(client_a, token_a))
+            t1.start()
+            started_event.wait(timeout=2.0)
+            t2 = threading.Thread(target=send_request, args=(client_b, token_b))
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(call_count, 1)
+        self.assertEqual(len(responses), 2)
+        for status, payload in responses:
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["success"])
+            self.assertIn("Coalesced single-flight result.", payload["explanation"])
+        self.assertEqual(sorted(bool(p["cached"]) for _, p in responses), [False, True])
+
+    def test_failure_of_one_page_does_not_block_other_pages_and_cleans_lock(self):
+        """3. A failure or exception on Page 1 leaves no dangling lock and Page 2 succeeds cleanly."""
+        from routes.pdf_routes import _page_explain_inflight
+
+        self._register_multipage_doc("isolation_doc.pdf", ["Page One Text", "Page Two Text"])
+        token = self._get_csrf(self.client)
+
+        def flaky_explain(**kwargs):
+            if kwargs["page_number"] == 1:
+                raise RuntimeError("Simulated unexpected crash on page 1")
+            return {
+                "success": True,
+                "page_number": kwargs["page_number"],
+                "explanation": "# Page 2\nPage 2 explanation unaffected.",
+                "error": None,
+                "model_used": "gemini-3.5-flash-lite",
+                "timing_ms": {"api_ms": 10.0, "total_ms": 10.0},
+            }
+
+        with patch("routes.pdf_routes.explain_page_content", side_effect=flaky_explain):
+            res1 = self.client.post(
+                "/explain-page",
+                json={"stored_filename": "isolation_doc.pdf", "page_number": 1},
+                headers={"X-CSRFToken": token},
+            )
+            self.assertEqual(res1.status_code, 500)
+            self.assertNotIn(("isolation_doc.pdf", 1), _page_explain_inflight)
+
+            res2 = self.client.post(
+                "/explain-page",
+                json={"stored_filename": "isolation_doc.pdf", "page_number": 2},
+                headers={"X-CSRFToken": token},
+            )
+
+        self.assertEqual(res2.status_code, 200)
+        data2 = res2.get_json()
+        self.assertTrue(data2["success"])
+        self.assertIn("Page 2 explanation unaffected.", data2["explanation"])
+
+    def test_backend_generation_terminates_within_total_time_budget(self):
+        """4. _generate_content_with_fallback aborts retries and fallbacks once overall budget expires."""
+        from google.genai import errors as genai_errors
+        from ai.analyzer import _generate_content_with_fallback
+
+        high_demand_err = genai_errors.ServerError(
+            503,
+            {"error": {"code": 503, "message": "This model is currently experiencing high demand.", "status": "UNAVAILABLE"}},
+        )
+        called_models = []
+
+        def fake_generate(**kwargs):
+            called_models.append(kwargs.get("model"))
+            raise high_demand_err
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = fake_generate
+
+        # Monotonic clock starts at 100.0 (deadline=110.0 for 10s budget), then advances past deadline
+        clock_ticks = iter([100.0, 100.1, 109.5, 111.0, 112.0, 113.0])
+
+        with patch("ai.analyzer._last_gemini_call_at", 0.0), \
+             patch("ai.analyzer.time.monotonic", side_effect=lambda: next(clock_ticks, 120.0)), \
+             patch("ai.analyzer._default_sleep") as mock_sleep:
+            with self.assertRaises(genai_errors.ServerError):
+                _generate_content_with_fallback(
+                    active_client=mock_client,
+                    primary_model="gemini-3.5-flash-lite",
+                    contents="Test prompt",
+                    operation_label="Budget Verification",
+                    allow_fallback=True,
+                    generation_deadline_seconds=10.0,
+                )
+
+        # Must terminate after primary attempt without sleeping or falling back after budget exhaustion
+        self.assertEqual(called_models, ["gemini-3.5-flash-lite"])
+        mock_sleep.assert_not_called()
+
+    def test_retry_jitter_respects_configured_bounds(self):
+        """5. Bounded equal jitter stays strictly within [min_jitter_ratio * cap, cap] and <= max_delay."""
+        from google.genai import errors as genai_errors
+        from ai.analyzer import _execute_with_retry
+
+        err = genai_errors.ServerError(503, {"error": {"code": 503, "message": "Unavailable"}})
+        attempts = 0
+        observed_sleeps = []
+
+        def always_fail_then_succeed():
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise err
+            return "recovered"
+
+        with patch("ai.analyzer.random.uniform", side_effect=lambda a, b: (a + b) / 2.0) as mock_uniform:
+            result = _execute_with_retry(
+                always_fail_then_succeed,
+                operation_name="Jitter Bounds Test",
+                max_retries=2,
+                initial_delay=2.0,
+                max_delay=3.0,
+                backoff_factor=2.0,
+                sleep_fn=observed_sleeps.append,
+                min_jitter_ratio=0.5,
+            )
+
+        self.assertEqual(result, "recovered")
+        self.assertEqual(mock_uniform.call_count, 2)
+        self.assertEqual(mock_uniform.call_args_list[0].args, (1.0, 2.0))
+        self.assertEqual(mock_uniform.call_args_list[1].args, (1.5, 3.0))
+        self.assertEqual(observed_sleeps, [1.5, 2.25])
+
+    def test_single_page_extraction_produces_exact_page_and_avoids_full_scan(self):
+        """6. extract_single_page_from_pdf extracts only target page text and detects out-of-bounds."""
+        from pdf_processing.extractor import extract_single_page_from_pdf
+
+        pdf_path = self._register_multipage_doc(
+            "three_pages.pdf",
+            ["Page One Alpha", "Page Two Beta", "Page Three Gamma"],
+        )
+
+        # Spy on pypdf.PageObject.extract_text to verify only 1 page is extracted
+        extract_calls = []
+        orig_extract_text = pypdf.PageObject.extract_text
+
+        def wrapped_extract(page_self, *args, **kwargs):
+            txt = orig_extract_text(page_self, *args, **kwargs)
+            extract_calls.append(txt)
+            return txt
+
+        with patch.object(pypdf.PageObject, "extract_text", new=wrapped_extract):
+            res2 = extract_single_page_from_pdf(pdf_path, 2)
+
+        self.assertTrue(res2["success"])
+        self.assertEqual(res2["page_number"], 2)
+        self.assertEqual(res2["total_pages"], 3)
+        self.assertIn("Page Two Beta", res2["text"])
+        self.assertNotIn("Page One Alpha", res2["text"])
+        self.assertNotIn("Page Three Gamma", res2["text"])
+        self.assertEqual(len(extract_calls), 1)
+
+        out_of_bounds = extract_single_page_from_pdf(pdf_path, 99)
+        self.assertFalse(out_of_bounds["success"])
+        self.assertTrue(out_of_bounds["page_not_found"])
+
+    def test_cached_requests_do_not_consume_generation_quota(self):
+        """7. Cached /explain-page reads bypass RATELIMIT_EXPLAIN while uncached calls enforce 429."""
+        self._create_configured_app((2, 600))
+        self._register_multipage_doc(
+            "quota_doc.pdf",
+            ["Page One Text", "Page Two Text", "Page Three Text"],
+        )
+        token = self._get_csrf(self.client)
+
+        with patch("routes.pdf_routes.explain_page_content") as mock_explain:
+            mock_explain.side_effect = lambda **kw: {
+                "success": True,
+                "page_number": kw["page_number"],
+                "explanation": f"# Page {kw['page_number']}\nGenerated once.",
+                "error": None,
+                "model_used": "gemini-3.5-flash-lite",
+                "timing_ms": {"api_ms": 5.0, "total_ms": 5.0},
+            }
+
+            # 2 uncached requests consume the (2, 600) generation quota
+            r1 = self.client.post("/explain-page", json={"stored_filename": "quota_doc.pdf", "page_number": 1}, headers={"X-CSRFToken": token})
+            r2 = self.client.post("/explain-page", json={"stored_filename": "quota_doc.pdf", "page_number": 2}, headers={"X-CSRFToken": token})
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(mock_explain.call_count, 2)
+
+            # Repeated cached hits on pages 1 & 2 must all succeed without consuming quota or returning 429
+            for _ in range(5):
+                rc1 = self.client.post("/explain-page", json={"stored_filename": "quota_doc.pdf", "page_number": 1}, headers={"X-CSRFToken": token})
+                rc2 = self.client.post("/explain-page", json={"stored_filename": "quota_doc.pdf", "page_number": 2}, headers={"X-CSRFToken": token})
+                self.assertEqual(rc1.status_code, 200)
+                self.assertEqual(rc2.status_code, 200)
+                self.assertTrue(rc1.get_json()["cached"])
+                self.assertTrue(rc2.get_json()["cached"])
+
+            self.assertEqual(mock_explain.call_count, 2)
+
+            # 3rd uncached generation request MUST trigger HTTP 429
+            r3 = self.client.post("/explain-page", json={"stored_filename": "quota_doc.pdf", "page_number": 3}, headers={"X-CSRFToken": token})
+            self.assertEqual(r3.status_code, 429)
+            self.assertEqual(mock_explain.call_count, 2)
+
+    def test_production_pacing_interval_and_testing_bypass(self):
+        """Backend pacing uses 5s min interval (<=12 RPM) in prod and bypasses in TESTING mode."""
+        from ai.analyzer import DEFAULT_GEMINI_MIN_INTERVAL_SECONDS, _coordinate_gemini_pacing
+
+        self.assertEqual(DEFAULT_GEMINI_MIN_INTERVAL_SECONDS, 5.0)
+
+        # In TESTING app context with default min_interval=None, pacing is bypassed
+        with self.app.app_context():
+            waited = _coordinate_gemini_pacing()
+            self.assertEqual(waited, 0.0)
+
+        # With explicit production interval under mocked clock, concurrent slots pace by >= 5s
+        sleeps = []
+        clock = iter([100.0, 100.2, 106.0])
+        with patch("ai.analyzer._last_gemini_call_at", 0.0), \
+             patch("ai.analyzer.time.monotonic", side_effect=lambda: next(clock, 110.0)):
+            w1 = _coordinate_gemini_pacing(sleep_fn=sleeps.append, min_interval=DEFAULT_GEMINI_MIN_INTERVAL_SECONDS)
+            w2 = _coordinate_gemini_pacing(sleep_fn=sleeps.append, min_interval=DEFAULT_GEMINI_MIN_INTERVAL_SECONDS)
+
+        self.assertEqual(w1, 0.0)
+        self.assertAlmostEqual(w2, 4.8, places=2)
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 4.8, places=2)
+
+    def test_fallback_models_verified_no_primary_duplication_and_redacted_logs(self):
+        """FALLBACK_MODELS avoids duplicating primary/unverified models and redacts secrets in logs."""
+        from ai.analyzer import FALLBACK_MODELS, _generate_content_with_fallback
+        from google.genai import errors as genai_errors
+
+        self.assertEqual(FALLBACK_MODELS, ("gemini-3.1-flash-lite",))
+        self.assertNotIn("gemini-3.5-flash-lite", FALLBACK_MODELS)
+        self.assertNotIn("gemini-3.5-flash", FALLBACK_MODELS)
+
+        called_models = []
+        secret_key = "AIzaSySecretProdLeakCheck987654321"
+        err = genai_errors.ServerError(
+            503,
+            {"error": {"code": 503, "message": f"Upstream overloaded key={secret_key}", "status": "UNAVAILABLE"}},
+        )
+
+        def always_503(**kwargs):
+            called_models.append(kwargs.get("model"))
+            raise err
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = always_503
+
+        with self.assertLogs("pdf_analyzer.ai", level="WARNING") as captured, \
+             patch("ai.analyzer._default_sleep"), \
+             patch("ai.analyzer._coordinate_gemini_pacing", return_value=0.0):
+            with self.assertRaises(genai_errors.ServerError):
+                _generate_content_with_fallback(
+                    active_client=mock_client,
+                    primary_model="gemini-3.5-flash-lite",
+                    contents="Test",
+                    operation_label="Fallback Redaction Check",
+                    allow_fallback=True,
+                )
+
+        # Primary retried once (2 attempts), then 1 fallback attempt — no primary duplication in fallback loop
+        self.assertEqual(called_models, ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+        joined_logs = "\n".join(captured.output)
+        self.assertNotIn(secret_key, joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+    def test_lock_cleanup_after_timeout_under_concurrent_threads(self):
+        """Process-local single-flight lock cleans up after TimeoutError across threads=2 concurrency."""
+        import threading
+        from routes.pdf_routes import _acquire_page_explain_lock, _page_explain_inflight
+
+        entered = threading.Event()
+        outcomes = []
+
+        def thread_one():
+            try:
+                with _acquire_page_explain_lock("locked_doc.pdf", 4):
+                    entered.set()
+                    raise TimeoutError("Simulated API deadline exceeded")
+            except TimeoutError:
+                outcomes.append("t1_timeout_cleaned")
+
+        def thread_two():
+            entered.wait(timeout=2.0)
+            with _acquire_page_explain_lock("locked_doc.pdf", 4):
+                outcomes.append("t2_acquired_after_t1")
+
+        t1 = threading.Thread(target=thread_one)
+        t2 = threading.Thread(target=thread_two)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertEqual(outcomes, ["t1_timeout_cleaned", "t2_acquired_after_t1"])
+        self.assertNotIn(("locked_doc.pdf", 4), _page_explain_inflight)
 
 
 if __name__ == "__main__":

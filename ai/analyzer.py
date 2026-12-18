@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from flask import current_app
 
@@ -35,7 +36,7 @@ try:
 except ImportError:
     httpx = None
 
-from ai.llm_client import create_gemini_client, get_model_name
+from ai.llm_client import create_gemini_client, get_model_name, get_timeout_seconds
 from pdf_processing.chunker import chunk_extracted_pages, retrieve_relevant_chunks, is_broad_query
 
 # Structured performance logger
@@ -54,14 +55,88 @@ DEFAULT_MAX_RETRIES = 1         # 1 retry = 2 attempts total (initial attempt + 
 DEFAULT_INITIAL_DELAY = 1.0     # Initial backoff delay in seconds
 DEFAULT_MAX_DELAY = 4.0         # Maximum backoff delay in seconds
 DEFAULT_BACKOFF_FACTOR = 2.0    # Exponential backoff factor
+DEFAULT_MIN_RETRY_JITTER_RATIO = 0.5         # Equal jitter floor [0.5 * cap, cap] for live retries
+DEFAULT_GENERATION_DEADLINE_SECONDS = 48.0   # Overall backend deadline across primary + fallback
+MIN_ATTEMPT_TIMEOUT_SECONDS = 5.0            # Minimum remaining budget required to start an API call
+DEFAULT_GEMINI_MIN_INTERVAL_SECONDS = 5.0    # >=5s spacing keeps live Gemini traffic <=12 RPM (under 15 RPM Free Tier quota)
 
-# Ordered fallback models when the primary model experiences 503 high demand or 429 bursts
+# Live-verified fallback models only (primary model gemini-3.5-flash-lite is never duplicated here;
+# gemini-3.5-flash is excluded until it passes live generateContent verification).
 FALLBACK_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
 )
+
+_gemini_pace_lock = threading.Lock()
+_last_gemini_call_at: float = 0.0
+
+
+def _is_testing_mode() -> bool:
+    """Returns True when running inside Flask TESTING mode."""
+    try:
+        if current_app and current_app.config.get("TESTING"):
+            return True
+    except RuntimeError:
+        pass
+    return False
+
+
+def _get_generation_deadline_seconds() -> float:
+    """Returns overall wall-clock budget (in seconds) allowed per generation operation."""
+    try:
+        if current_app:
+            val = current_app.config.get("GEMINI_GENERATION_DEADLINE_SECONDS", DEFAULT_GENERATION_DEADLINE_SECONDS)
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val)
+    except RuntimeError:
+        pass
+    return DEFAULT_GENERATION_DEADLINE_SECONDS
+
+
+def _get_gemini_min_interval_seconds() -> float:
+    """Returns minimum interval (in seconds) between live Gemini API launches."""
+    try:
+        if current_app:
+            val = current_app.config.get("GEMINI_MIN_INTERVAL_SECONDS", DEFAULT_GEMINI_MIN_INTERVAL_SECONDS)
+            if isinstance(val, (int, float)) and val >= 0:
+                return float(val)
+    except RuntimeError:
+        pass
+    return DEFAULT_GEMINI_MIN_INTERVAL_SECONDS
+
+
+def _coordinate_gemini_pacing(
+    deadline: Optional[float] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    min_interval: Optional[float] = None,
+) -> float:
+    """
+    Spaces out live Gemini API launches across concurrent worker threads so simultaneous
+    requests do not trigger avoidable 429 bursts or 503 spikes.
+    Skipped in Flask TESTING mode unless an explicit min_interval override is passed.
+    """
+    global _last_gemini_call_at
+
+    if min_interval is None and _is_testing_mode():
+        return 0.0
+
+    interval = float(min_interval) if min_interval is not None else _get_gemini_min_interval_seconds()
+    if interval <= 0:
+        return 0.0
+
+    with _gemini_pace_lock:
+        now = time.monotonic()
+        if (_last_gemini_call_at - now) > 300.0:
+            _last_gemini_call_at = 0.0
+        target_time = max(now, _last_gemini_call_at + interval)
+        if deadline is not None and (deadline - target_time) < MIN_ATTEMPT_TIMEOUT_SECONDS:
+            raise TimeoutError("Gemini generation deadline exhausted before paced request could start.")
+        _last_gemini_call_at = target_time
+        wait_seconds = target_time - now
+
+    if wait_seconds > 0:
+        effective_sleep = sleep_fn if sleep_fn is not None else _default_sleep
+        effective_sleep(wait_seconds)
+    return wait_seconds
 
 
 def _default_sleep(seconds: float) -> None:
@@ -122,12 +197,20 @@ def _extract_retry_delay(exc: Exception) -> Optional[float]:
         if headers and hasattr(headers, "get"):
             retry_after = headers.get("retry-after")
             if retry_after is not None:
+                raw_retry = str(retry_after).strip()
                 try:
-                    val = float(str(retry_after).strip())
+                    val = float(raw_retry)
                     if val >= 0:
                         return val
                 except (ValueError, TypeError):
-                    pass
+                    try:
+                        retry_dt = parsedate_to_datetime(raw_retry)
+                        if retry_dt.tzinfo is None:
+                            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+                        delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+                        return max(0.0, delta)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
 
     # 2. Check details dictionary in APIError
     details = getattr(exc, "details", None)
@@ -232,17 +315,23 @@ def _execute_with_retry(
     max_delay: float = DEFAULT_MAX_DELAY,
     backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    min_jitter_ratio: float = 0.0,
+    deadline: Optional[float] = None,
 ) -> Any:
     """
-    Executes a callable with bounded retries and exponential backoff with jitter
+    Executes a callable with bounded retries and exponential backoff with bounded/equal jitter
     for transient Gemini API failures (HTTP 429 rate limits, 5xx server errors, network timeouts).
-    Fails fast on permanent client errors (HTTP 400, 401, 403, 404, programming errors).
-    Respects Retry-After / provider retry delays when bounded by max_delay.
+    Fails fast on permanent client errors (HTTP 400, 401, 403, 404, quota exhaustion, programming errors).
+    Respects Retry-After headers and remaining overall generation deadline budget.
     """
     effective_sleep = sleep_fn if sleep_fn is not None else _default_sleep
     total_attempts = 1 + max(0, max_retries)
+    clamped_jitter_ratio = max(0.0, min(1.0, float(min_jitter_ratio)))
 
     for attempt in range(total_attempts):
+        if deadline is not None and attempt > 0 and time.monotonic() >= deadline:
+            raise TimeoutError(f"{operation_name} exceeded its remaining time budget before retry attempt {attempt + 1}.")
+
         try:
             return call_fn()
         except Exception as exc:
@@ -282,9 +371,21 @@ def _execute_with_retry(
                 # Valid provider delay within budget
                 delay = retry_after
             else:
-                # Exponential backoff with random jitter between 0 and calculated backoff cap
+                # Exponential backoff with bounded/equal jitter in [min_jitter_ratio * cap, cap]
                 backoff_cap = min(max_delay, initial_delay * (backoff_factor ** attempt))
-                delay = random.uniform(0.0, backoff_cap)
+                jitter_floor = clamped_jitter_ratio * backoff_cap
+                delay = random.uniform(jitter_floor, backoff_cap)
+
+            if deadline is not None:
+                remaining_budget = deadline - time.monotonic()
+                if remaining_budget <= 0 or (delay + MIN_ATTEMPT_TIMEOUT_SECONDS) > remaining_budget:
+                    logger.warning(
+                        "[PERF] %s skipping retry (delay %.2fs exceeds remaining budget %.2fs).",
+                        operation_name,
+                        delay,
+                        max(0.0, remaining_budget),
+                    )
+                    raise exc
 
             logger.info(
                 "[PERF] %s encountered retryable %s (%s). Retrying (attempt %d/%d) in %.2fs...",
@@ -302,19 +403,50 @@ def _execute_with_retry(
 def _should_try_fallback_model(exc: Exception) -> bool:
     """
     Determines whether failing on a primary model warrants probing alternative
-    Gemini models (e.g., 503 high demand, 429 burst/model quota, or 404 model unavailable).
-    Never falls back on programming errors or invalid API credentials.
+    Gemini models (e.g., 503 high demand, 429 transient burst, or 404 model unavailable).
+    Never falls back on permanent quota exhaustion, billing errors, invalid credentials, or code bugs.
     """
     retryable, category, _ = _classify_exception(exc)
     if retryable:
         return True
     if category == "quota_exhausted":
-        return True
+        return False
     code = getattr(exc, "code", None)
     err_str = str(exc).lower()
     if code == 404 or "not_found" in err_str or ("model" in err_str and "not found" in err_str):
         return True
     return False
+
+
+def _with_attempt_timeout_config(
+    gen_config: Optional[Any],
+    remaining_seconds: Optional[float],
+) -> Optional[Any]:
+    """
+    Clamps per-request HTTP timeout to the remaining overall generation budget when
+    remaining time drops below the configured client timeout.
+    """
+    if remaining_seconds is None or types is None:
+        return gen_config
+
+    configured_timeout = float(get_timeout_seconds())
+    if remaining_seconds >= configured_timeout:
+        return gen_config
+
+    bounded_ms = max(1000, int(max(1.0, remaining_seconds) * 1000))
+    try:
+        http_opts = types.HttpOptions(timeout=bounded_ms)
+        if gen_config is None:
+            return types.GenerateContentConfig(http_options=http_opts)
+        if hasattr(gen_config, "model_copy"):
+            return gen_config.model_copy(update={"http_options": http_opts})
+        if isinstance(gen_config, dict):
+            updated = dict(gen_config)
+            updated["http_options"] = {"timeout": bounded_ms}
+            return updated
+    except Exception:
+        return gen_config
+    return gen_config
 
 
 def _generate_content_with_fallback(
@@ -324,49 +456,84 @@ def _generate_content_with_fallback(
     operation_label: str,
     allow_fallback: bool,
     gen_config: Optional[Any] = None,
+    generation_deadline_seconds: Optional[float] = None,
+    pace_live_requests: Optional[bool] = None,
 ) -> Tuple[Any, str]:
     """
-    Executes Gemini generate_content with bounded retries on the primary model,
-    then automatically falls back across FALLBACK_MODELS on model-specific demand
-    spikes (503) or capacity limits when allow_fallback is True.
+    Executes Gemini generate_content with bounded retries and equal jitter on the primary model
+    under an overall wall-clock budget, then falls back across verified FALLBACK_MODELS on
+    transient 503/429/timeout/404 errors when remaining time budget allows.
     """
-    call_kwargs: Dict[str, Any] = {"model": primary_model, "contents": contents}
-    if gen_config is not None:
-        call_kwargs["config"] = gen_config
+    should_pace = allow_fallback if pace_live_requests is None else bool(pace_live_requests)
+    budget_seconds = (
+        float(generation_deadline_seconds)
+        if generation_deadline_seconds is not None
+        else _get_generation_deadline_seconds()
+    )
+    deadline = (time.monotonic() + budget_seconds) if budget_seconds > 0 else None
+
+    def _run_model_call(target_model: str) -> Any:
+        if should_pace:
+            _coordinate_gemini_pacing(deadline=deadline)
+        remaining = (deadline - time.monotonic()) if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError(f"{operation_label} exceeded its {budget_seconds:.0f}s generation deadline.")
+        attempt_kwargs: Dict[str, Any] = {"model": target_model, "contents": contents}
+        effective_config = _with_attempt_timeout_config(gen_config, remaining)
+        if effective_config is not None:
+            attempt_kwargs["config"] = effective_config
+        return active_client.models.generate_content(**attempt_kwargs)
 
     try:
         response = _execute_with_retry(
-            lambda: active_client.models.generate_content(**call_kwargs),
-            operation_name=f"{operation_label} ({primary_model})"
+            lambda: _run_model_call(primary_model),
+            operation_name=f"{operation_label} ({primary_model})",
+            min_jitter_ratio=DEFAULT_MIN_RETRY_JITTER_RATIO if allow_fallback else 0.0,
+            deadline=deadline,
         )
         return response, primary_model
     except Exception as primary_exc:
         if not allow_fallback or not _should_try_fallback_model(primary_exc):
             raise primary_exc
 
+        clean_primary_detail = _redact_sensitive_info(_extract_provider_error_detail(primary_exc))
         candidates = [m for m in FALLBACK_MODELS if m != primary_model]
         for fallback_model in candidates:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < MIN_ATTEMPT_TIMEOUT_SECONDS:
+                    logger.warning(
+                        "[FALLBACK] Overall generation deadline budget exhausted (%.2fs remaining) for %s. Skipping '%s'.",
+                        max(0.0, remaining),
+                        operation_label,
+                        fallback_model,
+                    )
+                    break
+
             logger.warning(
-                "[FALLBACK] Primary model '%s' failed for %s (%s). Retrying with fallback model '%s'...",
+                "[FALLBACK] Primary model '%s' failed for %s (%s: %s). Retrying with fallback model '%s'...",
                 primary_model,
                 operation_label,
-                primary_exc,
+                type(primary_exc).__name__,
+                clean_primary_detail[:180],
                 fallback_model
             )
-            call_kwargs["model"] = fallback_model
             try:
                 response = _execute_with_retry(
-                    lambda: active_client.models.generate_content(**call_kwargs),
+                    lambda fm=fallback_model: _run_model_call(fm),
                     operation_name=f"{operation_label} ({fallback_model} fallback)",
-                    max_retries=0
+                    max_retries=0,
+                    deadline=deadline,
                 )
                 return response, fallback_model
             except Exception as fallback_exc:
+                clean_fallback_detail = _redact_sensitive_info(_extract_provider_error_detail(fallback_exc))
                 logger.warning(
-                    "[FALLBACK] Fallback model '%s' failed for %s (%s).",
+                    "[FALLBACK] Fallback model '%s' failed for %s (%s: %s).",
                     fallback_model,
                     operation_label,
-                    fallback_exc
+                    type(fallback_exc).__name__,
+                    clean_fallback_detail[:180],
                 )
                 if not _should_try_fallback_model(fallback_exc):
                     break

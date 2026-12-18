@@ -4,20 +4,22 @@ Handles PDF upload, history viewing, API key management, cached summarization, a
 Features SQLite summary caching and structured performance timing logs.
 """
 
+from contextlib import contextmanager
 import hashlib
 import logging
 import os
 import shutil
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 from flask import Blueprint, render_template, request, redirect, url_for, flash, current_app, jsonify, session
 from flask_wtf.csrf import generate_csrf
 from flask_login import login_required, current_user
 
 from pdf_processing.validator import validate_pdf_file, generate_safe_filename
-from pdf_processing.extractor import extract_text_from_pdf
+from pdf_processing.extractor import extract_text_from_pdf, extract_single_page_from_pdf
 from config import is_production_mode
 from database.models import (
     insert_document,
@@ -1001,24 +1003,49 @@ def ask():
     )
 
 
+_page_explain_registry_lock = threading.Lock()
+_page_explain_inflight: Dict[Tuple[str, int], Dict[str, Any]] = {}
+
+
+@contextmanager
+def _acquire_page_explain_lock(stored_filename: str, page_number: int):
+    """
+    Reference-counted per-(document, page) single-flight lock with exception-safe cleanup.
+    Prevents duplicate concurrent Gemini calls for the same uncached page while allowing
+    different pages or documents to proceed independently.
+    """
+    key = (stored_filename, int(page_number))
+    with _page_explain_registry_lock:
+        entry = _page_explain_inflight.get(key)
+        if entry is None:
+            entry = {"lock": threading.Lock(), "waiters": 0}
+            _page_explain_inflight[key] = entry
+        entry["waiters"] += 1
+
+    page_lock = entry["lock"]
+    acquired = False
+    try:
+        acquired = page_lock.acquire()
+        yield
+    finally:
+        if acquired:
+            page_lock.release()
+        with _page_explain_registry_lock:
+            entry["waiters"] -= 1
+            if entry["waiters"] <= 0:
+                _page_explain_inflight.pop(key, None)
+
+
 @pdf_bp.route("/explain-page", methods=["POST"])
 @login_required
 def explain_page():
     """
     Generates and caches a publication-grade walkthrough of an individual PDF page.
-    Strictly verifies authenticated document ownership before accessing caches, files, or Gemini.
-    Returns JSON response with the structured explanation and cache status.
+    Verifies authentication, input validity, and document ownership before checking caches
+    or consuming explanation-generation rate limit quota. Coordinates single-flight page
+    generation and preserves previously cached explanations if regeneration fails.
     """
     explain_t0 = time.perf_counter()
-
-    # Rate limiting guard
-    reqs, win = current_app.config.get("RATELIMIT_EXPLAIN", (30, 600))
-    is_limited, retry_after = check_rate_limit("explain", reqs, win)
-    if is_limited:
-        return rate_limit_response(
-            retry_after,
-            message=f"Page explanation rate limit exceeded. Please wait {retry_after} seconds before requesting another explanation."
-        )
 
     # Support both Form submission and JSON payload
     data = request.get_json(silent=True) or request.form
@@ -1027,12 +1054,12 @@ def explain_page():
     page_num_str = str(data.get("page_number", "")).strip()
     regenerate = str(data.get("regenerate", "")).strip().lower() in ("true", "1")
 
-    if not page_num_str.isdigit():
+    if not page_num_str.isdigit() or int(page_num_str) < 1:
         return jsonify({"success": False, "error": "Invalid or missing page number."}), 400
 
     page_number = int(page_num_str)
 
-    # Authorize document ownership before cache lookup, file access, or Gemini call
+    # Authorize document ownership and valid file before cache lookup, quota consumption, or Gemini call
     doc = get_document_by_filename_for_user(stored_filename, current_user.id)
     if not doc:
         return jsonify({"success": False, "error": "Document not found."}), 404
@@ -1043,7 +1070,7 @@ def explain_page():
     if not is_valid:
         return jsonify({"success": False, "error": "Invalid document reference or file not found."}), 404
 
-    # 1. Check SQLite cache unless force-regenerating
+    # 1. Check SQLite cache before consuming rate limit quota unless force-regenerating
     cached = get_page_explanation(stored_filename, page_number) if not regenerate else None
     if cached:
         total_ms = (time.perf_counter() - explain_t0) * 1000
@@ -1063,34 +1090,60 @@ def explain_page():
             "timing_ms": {"api_ms": 0.0, "total_ms": total_ms}
         })
 
-    # 2. Extract text from PDF file
-    extraction_result = extract_text_from_pdf(file_path)
-    if not extraction_result["success"]:
-        return jsonify({"success": False, "error": extraction_result["error"] or "Failed to read PDF."}), 500
+    # 2. Single-flight deduplication per (stored_filename, page_number)
+    with _acquire_page_explain_lock(stored_filename, page_number):
+        if not regenerate:
+            cached = get_page_explanation(stored_filename, page_number)
+            if cached:
+                total_ms = (time.perf_counter() - explain_t0) * 1000
+                logger.info(
+                    "[PERF] Page Explain SINGLE-FLIGHT CACHE HIT | User: %s | File: %s | Page: %d | Latency: %.2f ms",
+                    current_user.id,
+                    stored_filename,
+                    page_number,
+                    total_ms
+                )
+                return jsonify({
+                    "success": True,
+                    "page_number": page_number,
+                    "explanation": cached["explanation"],
+                    "model_used": cached["model_used"],
+                    "cached": True,
+                    "timing_ms": {"api_ms": 0.0, "total_ms": total_ms}
+                })
 
-    target_page = next((p for p in extraction_result["pages"] if p["page_number"] == page_number), None)
-    if not target_page:
-        return jsonify({"success": False, "error": f"Page {page_number} not found in document."}), 404
+        # 3. Enforce rate limiting guard (30 requests / 10 min) only on uncached/regeneration requests
+        reqs, win = current_app.config.get("RATELIMIT_EXPLAIN", (30, 600))
+        is_limited, retry_after = check_rate_limit("explain", reqs, win)
+        if is_limited:
+            return rate_limit_response(
+                retry_after,
+                message=f"Page explanation rate limit exceeded. Please wait {retry_after} seconds before requesting another explanation."
+            )
 
-    if regenerate:
-        delete_page_explanation(stored_filename, page_number)
+        # 4. Extract only the requested page instead of parsing the entire PDF
+        extraction_result = extract_single_page_from_pdf(file_path, page_number)
+        if not extraction_result["success"]:
+            if extraction_result.get("page_not_found"):
+                return jsonify({"success": False, "error": f"Page {page_number} not found in document."}), 404
+            return jsonify({"success": False, "error": extraction_result["error"] or "Failed to read PDF."}), 500
 
-    # 3. Generate structured explanation with Gemini
-    result = explain_page_content(
-        page_number=page_number,
-        page_text=target_page["text"],
-        total_pages=extraction_result["total_pages"],
-        document_title=original_filename
-    )
-
-    # 4. Cache successful explanation in SQLite
-    if result["success"]:
-        save_page_explanation(
-            filename=stored_filename,
+        # 5. Generate structured explanation with Gemini (do NOT pre-delete cache on regenerate)
+        result = explain_page_content(
             page_number=page_number,
-            explanation=result["explanation"],
-            model_used=result["model_used"]
+            page_text=extraction_result["text"],
+            total_pages=extraction_result["total_pages"],
+            document_title=original_filename
         )
+
+        # 6. Cache/overwrite explanation in SQLite ONLY upon successful generation
+        if result["success"]:
+            save_page_explanation(
+                filename=stored_filename,
+                page_number=page_number,
+                explanation=result["explanation"],
+                model_used=result["model_used"]
+            )
 
     total_ms = (time.perf_counter() - explain_t0) * 1000
     result["cached"] = False

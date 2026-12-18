@@ -66,7 +66,7 @@ Reading and extracting actionable intelligence from dense, multi-page PDF docume
 - **Production WSGI Server:** Waitress 3.0.2 (pure-Python, multithreaded production WSGI server, included in requirements)
 - **Form Security & CSRF:** Flask-WTF 1.2.2, WTForms 3.3.1
 - **GenAI / LLM SDK:** Google GenAI SDK (`google-genai` 2.33.0)
-- **Default AI Model:** `gemini-flash-lite-latest` (~3–5s low-latency inference)
+- **Default AI Model:** `gemini-3.5-flash-lite` (~3–5s low-latency inference)
 - **Embedding Model:** `gemini-embedding-001` (Official Google GenAI document & query embeddings)
 - **PDF Extraction:** `pypdf` 6.21.2
 - **Database:** SQLite3 (`instance/pdf_analyzer.db`) with parameterized queries
@@ -198,7 +198,7 @@ The application reads configuration from `.env` and `config.py`:
 | `UPLOAD_FOLDER` | `uploads/` | Absolute or relative path to the directory where uploaded PDFs are stored. Created automatically if missing. |
 | `SESSION_COOKIE_SECURE` | Auto (`True` in prod, `False` in dev) | Enforces `Secure` flag on session cookies over HTTPS. Can be explicitly overridden (`true`/`false`). |
 | `GEMINI_API_KEY` | `None` | Google Gemini API key used by the `google-genai` SDK. |
-| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Model used for summarization and Q&A (`gemini-flash-lite-latest` recommended for ~3–5s latency; `gemini-flash-latest` also supported). |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model used for summarization, page walkthroughs, and Q&A (`gemini-3.5-flash-lite` default). |
 | `EMBEDDING_MODEL` | `gemini-embedding-001` | Official Google Gemini embedding model used for document and query vector embeddings. |
 | `EMBEDDING_BATCH_SIZE` | `50` | Batch size for document chunk embeddings to respect provider API batch ceilings. |
 | `CHUNK_SIZE` | `800` | Target maximum character count per text chunk for semantic RAG retrieval. |
@@ -336,7 +336,7 @@ PASSWORD_RESET_MAX_AGE=3600
 
 # Google GenAI API Credentials & Models
 GEMINI_API_KEY=your_production_gemini_api_key
-GEMINI_MODEL=gemini-flash-lite-latest
+GEMINI_MODEL=gemini-3.5-flash-lite
 EMBEDDING_MODEL=gemini-embedding-001
 ```
 
@@ -442,7 +442,7 @@ Configure the following environment variables in the Render Dashboard under **En
 | `WEB_CONCURRENCY` | `1` | **Crucial:** Restricts Gunicorn to 1 worker process on Render Free (512 MB RAM) |
 | `GUNICORN_THREADS` | `2` | Configures 2 threads per worker for concurrent I/O |
 | `GEMINI_API_KEY` | `your_actual_google_ai_studio_api_key` | Authenticates Google GenAI API calls |
-| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Default summarization and Q&A inference model |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Default summarization and Q&A inference model |
 | `EMBEDDING_MODEL` | `gemini-embedding-001` | Semantic text embedding model for RAG vector index |
 | `PUBLIC_BASE_URL` | `https://<your-service-name>.onrender.com` | Base URL used to construct absolute password reset links |
 | `USE_PROXY_FIX` | `true` | Enables ProxyFix to trust Render's upstream edge proxy headers |

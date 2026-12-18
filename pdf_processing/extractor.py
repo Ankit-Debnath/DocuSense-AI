@@ -42,6 +42,131 @@ def get_max_extracted_characters() -> int:
     return DEFAULT_MAX_EXTRACTED_CHARACTERS
 
 
+def _prepare_pdf_reader(stream: Any, effective_max_pages: int) -> Dict[str, Any]:
+    """
+    Opens a PDF stream, handles empty-password decryption, and validates total page count.
+    Returns a dict with keys: success, reader, total_pages, error.
+    """
+    reader = pypdf.PdfReader(stream)
+
+    if reader.is_encrypted:
+        try:
+            decrypted = reader.decrypt("")
+            if decrypted == 0:
+                return {
+                    "success": False,
+                    "reader": None,
+                    "total_pages": 0,
+                    "error": "This PDF is password-protected. Please provide an unencrypted PDF.",
+                }
+        except Exception:
+            return {
+                "success": False,
+                "reader": None,
+                "total_pages": 0,
+                "error": "This PDF is password-protected and cannot be read.",
+            }
+
+    num_pages = len(reader.pages)
+    if num_pages > effective_max_pages:
+        return {
+            "success": False,
+            "reader": None,
+            "total_pages": num_pages,
+            "error": (
+                f"Document exceeds the maximum allowed limit of {effective_max_pages} pages "
+                f"(found {num_pages} pages). Please upload a smaller document."
+            ),
+        }
+
+    return {
+        "success": True,
+        "reader": reader,
+        "total_pages": num_pages,
+        "error": None,
+    }
+
+
+def extract_single_page_from_pdf(
+    file_path: str,
+    page_number: int,
+    max_pages: Optional[int] = None,
+    max_characters: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Extracts text from a single 1-indexed PDF page without parsing every other page.
+
+    Returns:
+        dict: {
+            "success": bool,
+            "page_number": int,
+            "text": str,
+            "char_count": int,
+            "total_pages": int,
+            "page_not_found": bool,
+            "error": Optional[str],
+        }
+    """
+    effective_max_pages = max_pages if (isinstance(max_pages, int) and max_pages > 0) else get_max_pdf_pages()
+    effective_max_chars = max_characters if (isinstance(max_characters, int) and max_characters > 0) else get_max_extracted_characters()
+
+    result: Dict[str, Any] = {
+        "success": False,
+        "page_number": page_number,
+        "text": "",
+        "char_count": 0,
+        "total_pages": 0,
+        "page_not_found": False,
+        "error": None,
+    }
+
+    if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1:
+        result["page_not_found"] = True
+        result["error"] = f"Page {page_number} not found in document."
+        return result
+
+    try:
+        with open(file_path, "rb") as stream:
+            prep = _prepare_pdf_reader(stream, effective_max_pages)
+            result["total_pages"] = prep["total_pages"]
+            if not prep["success"]:
+                result["error"] = prep["error"]
+                return result
+
+            reader = prep["reader"]
+            num_pages = prep["total_pages"]
+            if num_pages == 0 or page_number > num_pages:
+                result["page_not_found"] = True
+                result["error"] = f"Page {page_number} not found in document."
+                return result
+
+            try:
+                page_text = reader.pages[page_number - 1].extract_text() or ""
+            except Exception:
+                result["error"] = f"Unable to extract text from page {page_number}."
+                return result
+
+            page_char_count = len(page_text.strip())
+            if page_char_count > effective_max_chars:
+                result["error"] = (
+                    f"Page exceeds the maximum allowed extractable text limit "
+                    f"({effective_max_chars:,} characters). Processing aborted."
+                )
+                return result
+
+            result["success"] = True
+            result["text"] = page_text
+            result["char_count"] = page_char_count
+            return result
+
+    except PdfReadError as pe:
+        result["error"] = f"Unable to read the PDF file. It may be corrupted or damaged. ({str(pe)})"
+        return result
+    except Exception as e:
+        result["error"] = f"An unexpected error occurred while processing the PDF: {str(e)}"
+        return result
+
+
 def extract_text_from_pdf(
     file_path: str,
     max_pages: Optional[int] = None,
@@ -78,35 +203,18 @@ def extract_text_from_pdf(
 
     try:
         with open(file_path, "rb") as stream:
-            reader = pypdf.PdfReader(stream)
+            prep = _prepare_pdf_reader(stream, effective_max_pages)
+            result["total_pages"] = prep["total_pages"]
+            if not prep["success"]:
+                result["error"] = prep["error"]
+                return result
 
-            # Handle encrypted / password-protected PDFs
-            if reader.is_encrypted:
-                try:
-                    # Attempt empty password in case of standard encryption without user password
-                    decrypted = reader.decrypt("")
-                    if decrypted == 0:
-                        result["error"] = "This PDF is password-protected. Please provide an unencrypted PDF."
-                        return result
-                except Exception:
-                    result["error"] = "This PDF is password-protected and cannot be read."
-                    return result
-
-            num_pages = len(reader.pages)
-            result["total_pages"] = num_pages
+            reader = prep["reader"]
+            num_pages = prep["total_pages"]
 
             if num_pages == 0:
                 result["success"] = True
                 result["error"] = "This PDF document contains no pages."
-                return result
-
-            # Pre-extraction guard: reject documents exceeding the page count ceiling
-            if num_pages > effective_max_pages:
-                result["success"] = False
-                result["error"] = (
-                    f"Document exceeds the maximum allowed limit of {effective_max_pages} pages "
-                    f"(found {num_pages} pages). Please upload a smaller document."
-                )
                 return result
 
             total_chars = 0

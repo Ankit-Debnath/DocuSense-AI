@@ -190,11 +190,7 @@ function bindCitationPills() {
 
             const pageAccordion = document.getElementById(`page-item-${pageNum}`);
             if (pageAccordion) {
-                const wasOpen = pageAccordion.open;
-                pageAccordion.open = true;
-                if (!wasOpen) {
-                    pageAccordion.dispatchEvent(new Event("toggle"));
-                }
+                openPageAccordion(pageAccordion);
                 pageAccordion.scrollIntoView({ behavior: "smooth", block: "center" });
 
                 pageAccordion.classList.add("page-accordion-highlight");
@@ -313,34 +309,123 @@ function renderPageExplanations() {
     });
 }
 
+const EXPLAIN_MIN_INTERVAL_MS = 5000;
+const EXPLAIN_FETCH_TIMEOUT_MS = 58000;
+const EXPLAIN_MAX_QUEUE_SIZE = 100;
+
 /**
- * Asynchronously requests, formats, and renders the AI walkthrough explanation for a given page.
+ * Updates the visual loading indicator for a page accordion.
  */
-async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFilename, isRegenerate = false) {
-    if (!pageNum || !storedFilename) return;
+function setPageLoadingState(pageNum, isVisible, statusText) {
+    const loading = document.getElementById(`page-loading-${pageNum}`);
+    if (!loading) return;
+    const textEl = loading.querySelector("span");
+    if (textEl) {
+        textEl.textContent = statusText || `Analyzing Page ${pageNum} and generating AI explanation...`;
+    }
+    loading.style.display = isVisible ? "flex" : "none";
+}
 
-    const accordion = document.getElementById(`page-item-${pageNum}`);
-    if (!accordion) return;
+/**
+ * Displays an actionable inline error state for a single page accordion.
+ */
+function showPageExplanationError(pageNum, errMsg) {
+    const errorBox = document.getElementById(`page-error-${pageNum}`);
+    if (errorBox) {
+        const msgEl = errorBox.querySelector(".error-msg");
+        if (msgEl) msgEl.textContent = errMsg;
+        errorBox.style.display = "flex";
+    } else if (typeof alert === "function") {
+        alert(errMsg);
+    }
+}
 
-    // Prevent duplicate concurrent requests for the same page
-    if (accordion.getAttribute("data-loading") === "true") return;
+/**
+ * Renders an already-loaded server-cached page explanation from the DOM immediately
+ * without placing the page in the Gemini generation queue.
+ * Returns true if cached content was present and rendered.
+ */
+function renderCachedPageExplanationIfPresent(pageNum) {
+    const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
+    if (!textContainer) return false;
 
     const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
-    const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
-    const loading = document.getElementById(`page-loading-${pageNum}`);
     const badge = document.getElementById(`page-badge-${pageNum}`);
     const errorBox = document.getElementById(`page-error-${pageNum}`);
 
-    // If not regenerating and content is already rendered, ensure visible and exit
-    if (!isRegenerate && textContainer && textContainer.getAttribute("data-rendered") === "true") {
+    if (textContainer.getAttribute("data-rendered") === "true") {
         if (wrap) wrap.style.display = "block";
-        return;
+        if (errorBox) errorBox.style.display = "none";
+        return true;
+    }
+
+    const rawElement = textContainer.querySelector(".page-explanation-raw");
+    if (rawElement && (rawElement.textContent || "").trim()) {
+        const cleanHtml = formatMarkdownToSafeHtml(rawElement.textContent.trim());
+        textContainer.innerHTML = cleanHtml;
+        textContainer.setAttribute("data-rendered", "true");
+        applyMathRendering(textContainer);
+        enhanceDocumentSections(textContainer);
+        bindCitationPills();
+
+        if (wrap) {
+            wrap.style.display = "block";
+            wrap.style.opacity = "1";
+        }
+        if (errorBox) errorBox.style.display = "none";
+        if (badge) badge.style.display = "inline-flex";
+
+        const h1 = textContainer.querySelector("h1, h2");
+        const headingEl = document.getElementById(`page-heading-${pageNum}`);
+        if (h1 && headingEl) {
+            headingEl.textContent = h1.textContent.trim();
+        }
+        return true;
+    }
+
+    return false;
+}
+
+/**
+ * Executes a single /explain-page network request with AbortController timeout and
+ * resilient JSON/non-JSON response handling. Always clears loading indicators in finally.
+ */
+async function executePageExplanationRequest({
+    pageNum,
+    storedFilename,
+    originalFilename,
+    isRegenerate = false,
+    timeoutMs = EXPLAIN_FETCH_TIMEOUT_MS,
+}) {
+    if (!pageNum || !storedFilename) {
+        return { success: false, cached: false, error: "Missing page reference." };
+    }
+
+    const accordion = document.getElementById(`page-item-${pageNum}`);
+    if (!accordion) {
+        return { success: false, cached: false, error: "Page container not found." };
+    }
+
+    const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
+    const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
+    const badge = document.getElementById(`page-badge-${pageNum}`);
+    const errorBox = document.getElementById(`page-error-${pageNum}`);
+
+    if (!isRegenerate && renderCachedPageExplanationIfPresent(pageNum)) {
+        accordion.removeAttribute("data-loading");
+        accordion.removeAttribute("data-queued");
+        setPageLoadingState(pageNum, false);
+        return { success: true, cached: true };
     }
 
     accordion.setAttribute("data-loading", "true");
     if (errorBox) errorBox.style.display = "none";
-    if (loading) loading.style.display = "flex";
+    setPageLoadingState(pageNum, true, `Analyzing Page ${pageNum} and generating AI explanation...`);
     if (wrap && isRegenerate) wrap.style.opacity = "0.5";
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : EXPLAIN_FETCH_TIMEOUT_MS;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), effectiveTimeout) : null;
 
     try {
         let csrfToken = getCSRFToken();
@@ -357,7 +442,7 @@ async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFi
 
         const performExplainRequest = async (tokenToUse) => {
             requestPayload.csrf_token = tokenToUse;
-            return await fetch("/explain-page", {
+            const fetchOptions = {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
@@ -366,7 +451,11 @@ async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFi
                     "Accept": "application/json"
                 },
                 body: JSON.stringify(requestPayload)
-            });
+            };
+            if (controller) {
+                fetchOptions.signal = controller.signal;
+            }
+            return await fetch("/explain-page", fetchOptions);
         };
 
         let response = await performExplainRequest(csrfToken);
@@ -374,7 +463,7 @@ async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFi
         // Handle token expiration: attempt automatic CSRF token refresh and single retry
         if (response.status === 400) {
             let peekData = null;
-            const contentType = response.headers.get("content-type") || "";
+            const contentType = (response.headers && response.headers.get("content-type")) || "";
             if (contentType.includes("application/json")) {
                 try {
                     peekData = await response.clone().json();
@@ -389,17 +478,34 @@ async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFi
             }
         }
 
-        let data;
-        const finalContentType = response.headers.get("content-type") || "";
+        let data = null;
+        const finalContentType = (response.headers && response.headers.get("content-type")) || "";
         if (finalContentType.includes("application/json")) {
-            data = await response.json();
+            try {
+                data = await response.json();
+            } catch (jsonErr) {
+                console.warn("Malformed JSON response from /explain-page:", jsonErr);
+                throw new Error("Server returned an incomplete JSON response. Please click Retry.");
+            }
         } else {
-            const textResponse = await response.text();
+            const textResponse = typeof response.text === "function" ? await response.text() : "";
             console.warn("Unexpected non-JSON response from /explain-page:", textResponse.slice(0, 150));
-            throw new Error(response.status === 400 ? "Security token expired. Please refresh the page." : "Server returned an invalid response.");
+            if (response.status === 400) {
+                throw new Error("Security token expired. Please refresh the page.");
+            }
+            if (response.status === 401 || response.status === 403) {
+                throw new Error("Your session has expired. Please sign in again and retry.");
+            }
+            if (response.status === 429) {
+                throw new Error("Too many explanation requests right now. Please wait a moment and click Retry.");
+            }
+            if (response.status === 502 || response.status === 503 || response.status === 504) {
+                throw new Error("The server or AI service temporarily timed out. Please click Retry.");
+            }
+            throw new Error("Server returned an invalid response. Please click Retry.");
         }
 
-        if (response.ok && data.success && data.explanation) {
+        if (response.ok && data && data.success && data.explanation) {
             if (textContainer) {
                 const cleanHtml = formatMarkdownToSafeHtml(data.explanation);
                 textContainer.innerHTML = cleanHtml;
@@ -428,32 +534,233 @@ async function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFi
             if (badge) {
                 badge.style.display = "inline-flex";
             }
-        } else {
-            const errMsg = data.error || "Failed to generate explanation for this page.";
-            if (errorBox) {
-                const msgEl = errorBox.querySelector(".error-msg");
-                if (msgEl) msgEl.textContent = errMsg;
-                errorBox.style.display = "flex";
-            } else {
-                alert(errMsg);
-            }
+
+            return { success: true, cached: Boolean(data.cached) };
         }
+
+        const errMsg = (data && data.error) || "Failed to generate explanation for this page.";
+        showPageExplanationError(pageNum, errMsg);
+        return { success: false, cached: false, error: errMsg };
     } catch (err) {
         console.error("Page explanation request failed:", err);
-        const errMsg = err && err.message && !err.message.includes("fetch") && !err.message.includes("JSON")
-            ? err.message
-            : "An error occurred while communicating with the server. Please check your connection or refresh the page.";
-        if (errorBox) {
-            const msgEl = errorBox.querySelector(".error-msg");
-            if (msgEl) msgEl.textContent = errMsg;
-            errorBox.style.display = "flex";
+        let errMsg;
+        if (err && err.name === "AbortError") {
+            errMsg = "Explanation request timed out. Please click Retry to try this page again.";
+        } else if (err && err.message && !err.message.includes("fetch") && !err.message.includes("JSON")) {
+            errMsg = err.message;
         } else {
-            alert(errMsg);
+            errMsg = "An error occurred while communicating with the server. Please check your connection or retry.";
         }
+        showPageExplanationError(pageNum, errMsg);
+        return { success: false, cached: false, error: errMsg };
     } finally {
-        if (loading) loading.style.display = "none";
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        setPageLoadingState(pageNum, false);
         if (wrap) wrap.style.opacity = "1";
         accordion.removeAttribute("data-loading");
+        accordion.removeAttribute("data-queued");
+    }
+}
+
+/**
+ * Creates a bounded FIFO queue (concurrency 1) that paces newly initiated Gemini
+ * generation requests by at least minIntervalMs (5s default) while letting
+ * failed pages settle independently without blocking subsequent queued pages.
+ */
+function createPageExplanationQueue(options = {}) {
+    const minIntervalMs = Number.isFinite(options.minIntervalMs) ? options.minIntervalMs : EXPLAIN_MIN_INTERVAL_MS;
+    const maxQueueSize = Number.isFinite(options.maxQueueSize) ? options.maxQueueSize : EXPLAIN_MAX_QUEUE_SIZE;
+    const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
+    const sleepFn = typeof options.sleepFn === "function" ? options.sleepFn : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const workerFn = typeof options.workerFn === "function" ? options.workerFn : executePageExplanationRequest;
+
+    const pendingQueue = [];
+    let activeKey = null;
+    let activePromise = null;
+    let isDraining = false;
+    let lastGenerationStartedAt = 0;
+
+    async function drain() {
+        if (isDraining) return;
+        isDraining = true;
+
+        try {
+            while (pendingQueue.length > 0) {
+                const item = pendingQueue.shift();
+                const accordion = typeof document !== "undefined" ? document.getElementById(`page-item-${item.pageNum}`) : null;
+                if (accordion) {
+                    accordion.removeAttribute("data-queued");
+                }
+
+                // Fast-path cached DOM explanations without consuming the 5-second generation interval
+                if (!item.isRegenerate && typeof document !== "undefined" && renderCachedPageExplanationIfPresent(item.pageNum)) {
+                    setPageLoadingState(item.pageNum, false);
+                    item.resolve({ success: true, cached: true });
+                    continue;
+                }
+
+                const prevStartedAt = lastGenerationStartedAt;
+                if (lastGenerationStartedAt > 0 && minIntervalMs > 0) {
+                    const elapsed = nowFn() - lastGenerationStartedAt;
+                    const waitMs = minIntervalMs - elapsed;
+                    if (waitMs > 0) {
+                        setPageLoadingState(
+                            item.pageNum,
+                            true,
+                            `Waiting to analyze Page ${item.pageNum} (pacing AI requests)...`
+                        );
+                        await sleepFn(waitMs);
+                    }
+                }
+
+                activeKey = item.key;
+                activePromise = item.promise;
+                const attemptStartedAt = nowFn();
+                lastGenerationStartedAt = attemptStartedAt;
+
+                try {
+                    const outcome = await workerFn({
+                        pageNum: item.pageNum,
+                        storedFilename: item.storedFilename,
+                        originalFilename: item.originalFilename,
+                        isRegenerate: item.isRegenerate,
+                        timeoutMs: item.timeoutMs
+                    });
+                    // Server-side cache hits should not force subsequent pages to wait 5 seconds
+                    if (outcome && outcome.cached === true) {
+                        lastGenerationStartedAt = prevStartedAt;
+                    }
+                    item.resolve(outcome || { success: false, cached: false });
+                } catch (workerErr) {
+                    item.resolve({ success: false, cached: false, error: workerErr ? workerErr.message : "Failed" });
+                } finally {
+                    activeKey = null;
+                    activePromise = null;
+                }
+            }
+        } finally {
+            isDraining = false;
+        }
+    }
+
+    function enqueue({ pageNum, storedFilename, originalFilename, isRegenerate = false, timeoutMs = EXPLAIN_FETCH_TIMEOUT_MS }) {
+        if (!pageNum || !storedFilename) {
+            return Promise.resolve({ success: false, cached: false, error: "Missing page reference." });
+        }
+
+        const key = `${storedFilename}::${pageNum}`;
+
+        // Avoid duplicate queued requests for an already active or queued page
+        if (activeKey === key && !isRegenerate && activePromise) {
+            return activePromise;
+        }
+
+        const existingQueued = pendingQueue.find((q) => q.key === key);
+        if (existingQueued) {
+            if (isRegenerate) {
+                existingQueued.isRegenerate = true;
+            }
+            return existingQueued.promise;
+        }
+
+        if (pendingQueue.length >= maxQueueSize) {
+            const errMsg = "Explanation queue limit reached. Please retry individual pages after current requests finish.";
+            if (typeof document !== "undefined") {
+                setPageLoadingState(pageNum, false);
+                showPageExplanationError(pageNum, errMsg);
+            }
+            return Promise.resolve({ success: false, cached: false, error: errMsg });
+        }
+
+        let resolveFn;
+        const promise = new Promise((resolve) => {
+            resolveFn = resolve;
+        });
+
+        pendingQueue.push({
+            key,
+            pageNum,
+            storedFilename,
+            originalFilename,
+            isRegenerate: Boolean(isRegenerate),
+            timeoutMs,
+            promise,
+            resolve: resolveFn
+        });
+
+        if (typeof document !== "undefined") {
+            const accordion = document.getElementById(`page-item-${pageNum}`);
+            const errorBox = document.getElementById(`page-error-${pageNum}`);
+            if (accordion) {
+                accordion.setAttribute("data-queued", "true");
+            }
+            if (errorBox) {
+                errorBox.style.display = "none";
+            }
+            const queuedAhead = pendingQueue.length - 1 + (activeKey ? 1 : 0);
+            setPageLoadingState(
+                pageNum,
+                true,
+                queuedAhead > 0
+                    ? `Queued Page ${pageNum} for AI explanation...`
+                    : `Analyzing Page ${pageNum} and generating AI explanation...`
+            );
+        }
+
+        drain();
+        return promise;
+    }
+
+    return {
+        enqueue,
+        getStatus: () => ({
+            queueLength: pendingQueue.length,
+            activeKey,
+            isDraining,
+            lastGenerationStartedAt
+        })
+    };
+}
+
+const defaultPageExplanationQueue = createPageExplanationQueue();
+
+/**
+ * Enqueues or renders an AI walkthrough explanation for a given page.
+ * Cached explanations render immediately without entering the generation queue.
+ */
+function fetchAndRenderPageExplanation(pageNum, storedFilename, originalFilename, isRegenerate = false) {
+    if (!pageNum || !storedFilename) return Promise.resolve({ success: false, cached: false });
+
+    const accordion = typeof document !== "undefined" ? document.getElementById(`page-item-${pageNum}`) : null;
+    if (typeof document !== "undefined" && !accordion) {
+        return Promise.resolve({ success: false, cached: false });
+    }
+
+    if (!isRegenerate && typeof document !== "undefined" && renderCachedPageExplanationIfPresent(pageNum)) {
+        return Promise.resolve({ success: true, cached: true });
+    }
+
+    if (accordion && !isRegenerate && (accordion.getAttribute("data-loading") === "true" || accordion.getAttribute("data-queued") === "true")) {
+        return Promise.resolve({ success: true, pending: true });
+    }
+
+    return defaultPageExplanationQueue.enqueue({
+        pageNum,
+        storedFilename,
+        originalFilename,
+        isRegenerate: Boolean(isRegenerate)
+    });
+}
+
+/**
+ * Opens a page accordion without dispatching a duplicate synthetic toggle event.
+ */
+function openPageAccordion(accordion) {
+    if (!accordion) return;
+    const wasOpen = accordion.open;
+    accordion.open = true;
+    if (!wasOpen && typeof accordion.__triggerAutoExplain === "function") {
+        accordion.__triggerAutoExplain();
     }
 }
 
@@ -476,39 +783,21 @@ function bindPageExplanationActions() {
 
             if (!hasText) return;
 
-            const textContainer = document.getElementById(`page-explanation-text-${pageNum}`);
-            if (textContainer && textContainer.getAttribute("data-rendered") === "true") {
-                const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
-                if (wrap) wrap.style.display = "block";
+            // Fast-path cached explanations immediately without touching the generation queue
+            if (renderCachedPageExplanationIfPresent(pageNum)) {
                 return;
             }
 
-            // If raw markdown is already loaded from server cache, render it
-            const rawElement = textContainer ? textContainer.querySelector(".page-explanation-raw") : null;
-            if (rawElement && (rawElement.textContent || "").trim()) {
-                const cleanHtml = formatMarkdownToSafeHtml(rawElement.textContent.trim());
-                textContainer.innerHTML = cleanHtml;
-                textContainer.setAttribute("data-rendered", "true");
-                applyMathRendering(textContainer);
-                enhanceDocumentSections(textContainer);
-                bindCitationPills();
-                const wrap = document.getElementById(`page-explanation-wrap-${pageNum}`);
-                if (wrap) wrap.style.display = "block";
-                const badge = document.getElementById(`page-badge-${pageNum}`);
-                if (badge) badge.style.display = "inline-flex";
-
-                const h1 = textContainer.querySelector("h1, h2");
-                const headingEl = document.getElementById(`page-heading-${pageNum}`);
-                if (h1 && headingEl) {
-                    headingEl.textContent = h1.textContent.trim();
-                }
+            // Skip duplicate triggers if already queued or loading
+            if (accordion.getAttribute("data-loading") === "true" || accordion.getAttribute("data-queued") === "true") {
                 return;
             }
 
-            // Otherwise, fetch on-demand directly upon expanding the dropdown
+            // Otherwise, enqueue on-demand explanation
             fetchAndRenderPageExplanation(pageNum, storedFilename, originalFilename, false);
         };
 
+        accordion.__triggerAutoExplain = triggerAutoExplain;
         accordion.addEventListener("toggle", triggerAutoExplain);
 
         // If the accordion was already open on initial page load (e.g. Page 1 for short docs), trigger immediately
@@ -517,7 +806,7 @@ function bindPageExplanationActions() {
         }
     });
 
-    // Attach click handlers for inline retry and regenerate actions
+    // Attach click handlers for individual inline retry and regenerate actions (selected page only)
     document.querySelectorAll(".btn-refresh-explanation, .btn-retry-explanation").forEach(btn => {
         if (btn.getAttribute("data-bound") === "true") return;
         btn.setAttribute("data-bound", "true");
@@ -1265,6 +1554,7 @@ function initStaggeredLists() {
     });
 }
 
+if (typeof document !== "undefined") {
 document.addEventListener("DOMContentLoaded", () => {
     // 0. Initialize interactive UI components
     initNavbar();
@@ -1294,11 +1584,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (expandPagesBtn) {
         expandPagesBtn.addEventListener("click", () => {
             document.querySelectorAll("details.page-accordion").forEach(d => {
-                const wasOpen = d.open;
-                d.open = true;
-                if (!wasOpen) {
-                    d.dispatchEvent(new Event("toggle"));
-                }
+                openPageAccordion(d);
             });
         });
     }
@@ -1371,3 +1657,19 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     });
 });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+        EXPLAIN_MIN_INTERVAL_MS,
+        EXPLAIN_FETCH_TIMEOUT_MS,
+        EXPLAIN_MAX_QUEUE_SIZE,
+        createPageExplanationQueue,
+        executePageExplanationRequest,
+        renderCachedPageExplanationIfPresent,
+        fetchAndRenderPageExplanation,
+        openPageAccordion,
+        bindPageExplanationActions,
+        bindCitationPills,
+    };
+}
