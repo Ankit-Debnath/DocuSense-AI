@@ -295,5 +295,245 @@ class TestGroundedPrefaceQAAndCitations(unittest.TestCase):
             small_sem.release()
 
 
+class TestMorphologicalLexicalAndIndexingReliability(unittest.TestCase):
+    def test_morphological_normalization_handles_plurals_and_verbs_safely(self):
+        from pdf_processing.chunker import _normalize_token
+
+        self.assertEqual(_normalize_token("followed"), "follow")
+        self.assertEqual(_normalize_token("follows"), "follow")
+        self.assertEqual(_normalize_token("following"), "follow")
+        self.assertEqual(_normalize_token("chapters"), "chapter")
+        self.assertEqual(_normalize_token("chapter"), "chapter")
+        self.assertEqual(_normalize_token("components"), "component")
+        self.assertEqual(_normalize_token("component"), "component")
+        self.assertEqual(_normalize_token("elements"), "element")
+        self.assertEqual(_normalize_token("element"), "element")
+        self.assertEqual(_normalize_token("batches"), "batch")
+        self.assertEqual(_normalize_token("studies"), "study")
+        self.assertEqual(_normalize_token("running"), "run")
+        # Preserve technical/short words ending in ss/us/is
+        self.assertEqual(_normalize_token("loss"), "loss")
+        self.assertEqual(_normalize_token("class"), "class")
+        self.assertEqual(_normalize_token("analysis"), "analysis")
+        self.assertEqual(_normalize_token("this"), "this")
+
+    def test_exact_failing_question_retrieves_preface_chunk_rank_1(self):
+        if not os.path.isfile(PYTORCH_PDF_PATH):
+            self.skipTest("Deep_Learning_with_PyTorch.pdf not present in uploads/")
+
+        ext = extract_text_from_pdf(PYTORCH_PDF_PATH)
+        chunks = chunk_extracted_pages(ext["pages"])
+        question = "What are the four components followed by every chapter?"
+        top = retrieve_relevant_chunks(chunks, question, top_k=4)
+
+        self.assertTrue(top)
+        best = top[0]
+        self.assertEqual(best["page_number"], 6)
+        for item in ("1. Intuition", "2. Mathematics", "3. PyTorch implementation", "4. A small project"):
+            self.assertIn(item, best["text"])
+
+    def test_list_intent_and_grammatical_form_variants(self):
+        from pdf_processing.chunker import LIST_INTENT_KEYWORDS
+
+        for kw in ("components", "elements", "items", "steps", "points", "numbered"):
+            self.assertIn(kw, LIST_INTENT_KEYWORDS)
+
+        chunks = [
+            {
+                "chunk_id": 1,
+                "chunk_index": 0,
+                "page_number": 1,
+                "text": "A general paragraph mentioning chapter organization briefly without a list.",
+            },
+            {
+                "chunk_id": 2,
+                "chunk_index": 1,
+                "page_number": 2,
+                "text": "Every chapter follows a structured template:\n1. First element.\n2. Second element.",
+            },
+        ]
+        # Query uses 'chapters' + 'followed' + 'elements' (all different grammatical forms)
+        res = retrieve_relevant_chunks(chunks, "Which elements are followed by chapters?", top_k=2)
+        self.assertEqual(res[0]["page_number"], 2)
+
+    def _make_dummy_embedding_client(self):
+        class DummyResp:
+            def __init__(self, texts):
+                self.embeddings = [
+                    type(
+                        "E",
+                        (),
+                        {
+                            "values": [
+                                float(sum(ord(c) for c in t) % 97 + 1),
+                                float(len(t) % 53 + 1),
+                                float(t.lower().count("chapter") + t.lower().count("pattern") + 0.1),
+                            ]
+                        },
+                    )()
+                    for t in texts
+                ]
+
+        return type(
+            "DummyClient",
+            (),
+            {
+                "models": type(
+                    "M",
+                    (),
+                    {
+                        "embed_content": lambda _self, model, contents, config=None: DummyResp(
+                            contents if isinstance(contents, list) else [contents]
+                        )
+                    },
+                )()
+            },
+        )()
+
+    def _make_minimal_pdf_bytes(self, text="Sample document chapter text"):
+        import io
+        return (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> "
+            b"/MediaBox [0 0 612 792] /Contents 5 0 R >> endobj\n"
+            b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+            b"5 0 obj << /Length " + str(len(text) + 32).encode("ascii") + b" >> stream\n"
+            b"BT /F1 12 Tf 100 700 Td (" + text.encode("ascii") + b") Tj ET\n"
+            b"endstream\nendobj\n"
+            b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+            b"0000000115 00000 n \n0000000262 00000 n \n0000000341 00000 n \n"
+            b"trailer << /Root 1 0 R /Size 6 >>\nstartxref\n420\n%%EOF"
+        )
+
+    def test_upload_triggers_indexing_and_gracefully_handles_embedding_failure(self):
+        import io
+        import shutil
+        import tempfile
+        from app import create_app
+        from config import Config
+        from database.models import create_user, count_document_chunks, get_all_documents_for_user
+
+        tmp = tempfile.mkdtemp()
+        try:
+            class UploadIndexConfig(Config):
+                TESTING = True
+                WTF_CSRF_ENABLED = False
+                AUTO_INDEX_ON_UPLOAD = True
+                UPLOAD_FOLDER = os.path.join(tmp, "uploads")
+                INSTANCE_FOLDER = os.path.join(tmp, "instance")
+                DATABASE_PATH = os.path.join(tmp, "instance", "test.db")
+                EMBEDDING_MODEL = "gemini-embedding-001"
+
+            app = create_app(UploadIndexConfig)
+            client = app.test_client()
+            user_id = create_user("idx_user@example.com", "Password1234!", db_path=UploadIndexConfig.DATABASE_PATH)
+            client.post("/login", data={"email": "idx_user@example.com", "password": "Password1234!"})
+
+            dummy = self._make_dummy_embedding_client()
+            with patch("ai.embedding_client.create_gemini_client", return_value=dummy):
+                res = client.post(
+                    "/upload",
+                    data={"pdf_file": (io.BytesIO(self._make_minimal_pdf_bytes("Indexed upload text")), "idx_ok.pdf")},
+                    content_type="multipart/form-data",
+                )
+            self.assertEqual(res.status_code, 200)
+            docs = get_all_documents_for_user(user_id, db_path=UploadIndexConfig.DATABASE_PATH)
+            self.assertEqual(len(docs), 1)
+            self.assertGreater(count_document_chunks(docs[0]["id"], db_path=UploadIndexConfig.DATABASE_PATH), 0)
+
+            # Upload with embedding failure still succeeds gracefully
+            with patch("ai.embedding_client.create_gemini_client", side_effect=RuntimeError("API down")):
+                res_fail = client.post(
+                    "/upload",
+                    data={"pdf_file": (io.BytesIO(self._make_minimal_pdf_bytes("Fallback upload text")), "idx_fail.pdf")},
+                    content_type="multipart/form-data",
+                )
+            self.assertEqual(res_fail.status_code, 200)
+            docs2 = get_all_documents_for_user(user_id, db_path=UploadIndexConfig.DATABASE_PATH)
+            self.assertEqual(len(docs2), 2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_backfill_zero_chunk_docs_deduplicates_and_respects_ownership(self):
+        import shutil
+        import tempfile
+        from database.db import init_db
+        from database.models import (
+            create_user,
+            insert_document,
+            count_document_chunks,
+            get_document_chunks,
+        )
+        from ai.indexing_service import backfill_unindexed_documents
+
+        tmp = tempfile.mkdtemp()
+        try:
+            uploads = os.path.join(tmp, "uploads")
+            os.makedirs(uploads, exist_ok=True)
+            db_path = os.path.join(tmp, "test.db")
+            init_db(db_path)
+
+            user_a = create_user("owner_a@example.com", "Password1234!", db_path=db_path)
+            user_b = create_user("owner_b@example.com", "Password1234!", db_path=db_path)
+
+            pdf_a = os.path.join(uploads, "a.pdf")
+            pdf_b = os.path.join(uploads, "b.pdf")
+            with open(pdf_a, "wb") as f:
+                f.write(self._make_minimal_pdf_bytes("User A document content"))
+            with open(pdf_b, "wb") as f:
+                f.write(self._make_minimal_pdf_bytes("User B document content"))
+
+            doc_a = insert_document("a.pdf", "a.pdf", 1, 25, "processed", user_id=user_a, db_path=db_path)
+            doc_b = insert_document("b.pdf", "b.pdf", 1, 25, "processed", user_id=user_b, db_path=db_path)
+            dummy = self._make_dummy_embedding_client()
+
+            # Backfill strictly scoped to User A
+            s1 = backfill_unindexed_documents(
+                user_id=user_a,
+                upload_folder=uploads,
+                client=dummy,
+                model_name="gemini-embedding-001",
+                db_path=db_path,
+            )
+            self.assertEqual(s1["indexed"], 1)
+            self.assertEqual(count_document_chunks(doc_a, db_path=db_path), 1)
+            self.assertEqual(count_document_chunks(doc_b, db_path=db_path), 0)
+            stored_chunks = get_document_chunks(doc_a, db_path=db_path)
+            self.assertEqual(stored_chunks[0]["embedding_model"], "gemini-embedding-001")
+
+            # Re-running backfill must not duplicate chunks
+            s2 = backfill_unindexed_documents(
+                user_id=user_a,
+                upload_folder=uploads,
+                client=dummy,
+                model_name="gemini-embedding-001",
+                db_path=db_path,
+            )
+            self.assertEqual(s2["checked"], 0)
+            self.assertEqual(s2["indexed"], 0)
+            self.assertEqual(count_document_chunks(doc_a, db_path=db_path), 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_hybrid_retrieval_falls_back_gracefully_when_embeddings_fail(self):
+        pages = [
+            {
+                "page_number": 6,
+                "text": "Every chapter follows the same pattern:\n1. Intuition\n2. Mathematics\n3. PyTorch implementation\n4. A small project",
+            }
+        ]
+        with patch("ai.indexing_service.ensure_document_indexed", side_effect=RuntimeError("Embedding offline")):
+            res = retrieve_hybrid_chunks(
+                document_id=999,
+                query="What are the four components followed by every chapter?",
+                pages=pages,
+                top_k=2,
+            )
+        self.assertEqual(res["retrieval_method"], "keyword_only")
+        self.assertEqual(res["chunks"][0]["page_number"], 6)
+
+
 if __name__ == "__main__":
     unittest.main()

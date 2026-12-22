@@ -1200,14 +1200,14 @@ function initThemeToggle() {
 function initUploadDropzone() {
     const dropzone = document.getElementById("upload-dropzone");
     const fileInput = document.getElementById("pdf_file");
-    const browseBtn = document.getElementById("btn-browse-file");
+    const browseBtn = document.getElementById("btn-upload-trigger") || document.getElementById("btn-browse-file");
     const defaultContent = document.getElementById("dropzone-content-default");
     const selectedBar = document.getElementById("file-selected-bar");
     const selectedName = document.getElementById("file-selected-name");
     const selectedSize = document.getElementById("file-selected-size");
-    const clearBtn = document.getElementById("btn-clear-file");
+    const clearBtn = document.getElementById("btn-remove-file") || document.getElementById("btn-clear-file");
     const uploadForm = document.getElementById("upload-form");
-    const submitBtn = document.getElementById("upload-submit-btn");
+    const submitBtn = document.getElementById("upload-btn") || document.getElementById("upload-submit-btn");
     const loadingState = document.getElementById("upload-loading-state");
 
     if (!dropzone || !fileInput) return;
@@ -1224,6 +1224,7 @@ function initUploadDropzone() {
         if (!file) {
             if (defaultContent) defaultContent.style.display = "block";
             if (selectedBar) selectedBar.style.display = "none";
+            if (submitBtn) submitBtn.disabled = true;
             return;
         }
 
@@ -1232,6 +1233,7 @@ function initUploadDropzone() {
         if (!isPdf) {
             alert("Please select a valid PDF document (.pdf).");
             fileInput.value = "";
+            if (submitBtn) submitBtn.disabled = true;
             return;
         }
 
@@ -1239,6 +1241,7 @@ function initUploadDropzone() {
         if (selectedSize) selectedSize.textContent = `(${formatBytes(file.size)})`;
         if (defaultContent) defaultContent.style.display = "none";
         if (selectedBar) selectedBar.style.display = "flex";
+        if (submitBtn) submitBtn.disabled = false;
     };
 
     // Drag and Drop event bindings
@@ -1278,11 +1281,13 @@ function initUploadDropzone() {
         });
     }
 
-    // Direct dropzone click triggers file dialog if default content is visible
+    // Direct dropzone click triggers file dialog except when clicking interactive action buttons
     dropzone.addEventListener("click", (e) => {
-        if (e.target !== clearBtn && !clearBtn?.contains(e.target)) {
-            fileInput.click();
+        const clickedButton = e.target.closest && e.target.closest("button");
+        if (clickedButton || e.target === clearBtn || clearBtn?.contains(e.target)) {
+            return;
         }
+        fileInput.click();
     });
 
     // File input change handler

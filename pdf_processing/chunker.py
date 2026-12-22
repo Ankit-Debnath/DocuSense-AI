@@ -274,6 +274,49 @@ def _tokenize(text: str) -> List[str]:
     return [word.lower() for word in re.findall(r"\b\w+\b", text) if len(word) > 1]
 
 
+def _normalize_token(token: str) -> str:
+    """
+    Lightweight, conservative morphological suffix normalization for lexical retrieval.
+    Handles common plural and verb inflections (e.g. followed/follows/following -> follow,
+    chapters -> chapter, components -> component, elements -> element) without damaging
+    short words or technical terms ending in ss/us/is.
+    """
+    t = (token or "").lower().strip()
+    if len(t) <= 3 or not t.isalpha():
+        return t
+
+    if t.endswith("ies") and len(t) > 4:
+        return t[:-3] + "y"
+    if t.endswith("ied") and len(t) > 4:
+        return t[:-3] + "y"
+    if t.endswith("ing") and len(t) > 5:
+        stem = t[:-3]
+        if len(stem) >= 2 and stem[-1] == stem[-2] and stem[-1] not in ("l", "s", "z"):
+            stem = stem[:-1]
+        return stem
+    if t.endswith("eed") and len(t) > 4:
+        return t[:-1]
+    if t.endswith("ed") and len(t) > 4:
+        stem = t[:-2]
+        if len(stem) >= 2 and stem[-1] == stem[-2] and stem[-1] not in ("l", "s", "z"):
+            stem = stem[:-1]
+        return stem
+    if t.endswith("es") and len(t) > 4:
+        stem = t[:-2]
+        if stem.endswith(("s", "x", "z", "ch", "sh")):
+            return stem
+    if t.endswith("s") and not t.endswith(("ss", "us", "is")):
+        return t[:-1]
+    return t
+
+
+LIST_INTENT_KEYWORDS = (
+    "numbered", "list", "listed", "steps", "items", "points",
+    "parts", "pattern", "components", "elements", "stages",
+    "phases", "types", "categories", "features",
+)
+
+
 def is_broad_query(query: str) -> bool:
     """
     Detects whether a user query is asking for a comprehensive, section-by-section,
@@ -335,9 +378,10 @@ def retrieve_relevant_chunks(
     raw_query_tokens = [t for t in _tokenize(query) if t not in STOPWORDS]
     if not raw_query_tokens:
         raw_query_tokens = _tokenize(query)
-    unique_query_tokens = list(dict.fromkeys(raw_query_tokens))
+    unique_query_tokens = list(dict.fromkeys(_normalize_token(t) for t in raw_query_tokens))
 
-    # Pre-tokenize each chunk using word boundaries (avoids false substring hits like 'part' in 'particular')
+    # Pre-tokenize each chunk using word boundaries + morphological normalization
+    # (avoids false substring hits like 'part' in 'particular' while matching follows/followed/following)
     num_chunks = len(chunks)
     chunk_term_counts: List[Dict[str, int]] = []
     chunk_norm_texts: List[str] = []
@@ -349,7 +393,8 @@ def retrieve_relevant_chunks(
         chunk_norm_texts.append(norm_text)
         counts: Dict[str, int] = {}
         for tok in _tokenize(text_raw):
-            counts[tok] = counts.get(tok, 0) + 1
+            ntok = _normalize_token(tok)
+            counts[ntok] = counts.get(ntok, 0) + 1
         chunk_term_counts.append(counts)
         for q_tok in unique_query_tokens:
             if q_tok in counts:
@@ -357,9 +402,7 @@ def retrieve_relevant_chunks(
 
     # Detect whether the query asks about a numbered or bulleted list
     q_lower = query.lower()
-    asks_for_list = any(
-        kw in q_lower for kw in ("numbered", "list", "listed", "steps", "items", "points", "parts", "pattern")
-    )
+    asks_for_list = any(kw in q_lower for kw in LIST_INTENT_KEYWORDS)
 
     scored_chunks = []
     for idx, chunk in enumerate(chunks):

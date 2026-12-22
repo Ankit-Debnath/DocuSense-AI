@@ -428,3 +428,83 @@ def index_document(
         "embedding_model": resolved_model,
         "error": None
     }
+
+
+def backfill_unindexed_documents(
+    user_id: Optional[int] = None,
+    upload_folder: Optional[str] = None,
+    client: Optional[Any] = None,
+    model_name: Optional[str] = None,
+    limit: Optional[int] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Safely indexes existing documents that currently have zero rows in document_chunks.
+    Preserves document ownership scoping when user_id is provided, skips missing files
+    and already-indexed documents (preventing duplicate chunks), and logs failures gracefully.
+    """
+    from database.models import get_all_documents, get_all_documents_for_user
+
+    resolved_upload_folder = upload_folder
+    if not resolved_upload_folder:
+        try:
+            from flask import current_app
+            if current_app:
+                resolved_upload_folder = current_app.config.get("UPLOAD_FOLDER")
+        except Exception:
+            pass
+    if not resolved_upload_folder:
+        try:
+            from config import Config
+            resolved_upload_folder = getattr(Config, "UPLOAD_FOLDER", "uploads")
+        except Exception:
+            resolved_upload_folder = "uploads"
+
+    summary: Dict[str, Any] = {
+        "checked": 0,
+        "indexed": 0,
+        "skipped": 0,
+        "failed": 0,
+        "errors": [],
+    }
+
+    if user_id is not None:
+        all_docs = get_all_documents_for_user(int(user_id), db_path=db_path)
+    else:
+        all_docs = get_all_documents(db_path=db_path)
+
+    rows = [d for d in all_docs if count_document_chunks(d["id"], db_path=db_path) == 0]
+    rows.sort(key=lambda d: d["id"])
+    if isinstance(limit, int) and limit > 0:
+        rows = rows[:limit]
+
+    for row in rows:
+        summary["checked"] += 1
+        doc_id = row["id"]
+        filename = row["filename"]
+        file_path = os.path.join(resolved_upload_folder, filename)
+        if not os.path.isfile(file_path):
+            summary["skipped"] += 1
+            continue
+
+        try:
+            res = ensure_document_indexed(
+                document_id=doc_id,
+                file_path=file_path,
+                client=client,
+                model_name=model_name,
+                db_path=db_path,
+            )
+            if res.get("indexed"):
+                if res.get("freshly_indexed"):
+                    summary["indexed"] += 1
+                else:
+                    summary["skipped"] += 1
+            else:
+                summary["failed"] += 1
+                summary["errors"].append(f"doc_id={doc_id}: {res.get('error') or 'indexing failed'}")
+        except Exception as exc:
+            summary["failed"] += 1
+            summary["errors"].append(f"doc_id={doc_id}: {exc}")
+
+    return summary

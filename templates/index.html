@@ -29,17 +29,7 @@
         </div>
 
         <div class="upload-title">Drag &amp; drop your PDF here</div>
-        <div class="upload-subtitle">or select a document from your computer to start analyzing</div>
-
-        <div class="upload-browse-row">
-            <button type="button" class="btn-browse" id="btn-browse-trigger">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                    <polyline points="14 2 14 8 20 8"></polyline>
-                </svg>
-                <span>Browse Files</span>
-            </button>
-        </div>
+        <div class="upload-subtitle">or click Upload PDF to choose a document from your computer</div>
 
         <div class="file-meta-pill">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -69,13 +59,19 @@
         </div>
 
         <div class="upload-action-group">
-            <button type="submit" class="btn-upload" id="upload-btn">
+            <button type="button" class="btn-upload-select" id="btn-upload-trigger">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polyline points="16 16 12 12 8 16"></polyline>
-                    <line x1="12" y1="12" x2="12" y2="21"></line>
-                    <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"></path>
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="17 8 12 3 7 8"></polyline>
+                    <line x1="12" y1="3" x2="12" y2="15"></line>
                 </svg>
-                <span>Upload &amp; Analyze PDF</span>
+                <span>Upload PDF</span>
+            </button>
+            <button type="submit" class="btn-upload btn-analyze" id="upload-btn" disabled>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z"></path>
+                </svg>
+                <span>Analyze PDF</span>
             </button>
         </div>
 

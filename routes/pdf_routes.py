@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import hashlib
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -136,15 +137,89 @@ def _validate_stored_filename(stored_filename: str, upload_folder: str) -> tuple
     return True, resolved_path
 
 
+def _extract_page_topic(page_number: int, page_text: str, explanation: Optional[str] = None) -> str:
+    """
+    Extracts a concise, human-readable topic label for a page accordion header.
+    Prefers the heading from a cached AI explanation if present; otherwise derives
+    the first meaningful heading/title line from the page text without extra API calls.
+    """
+    # 1. Prefer cached AI explanation heading (e.g. "# Page 2 — Backpropagation")
+    if explanation:
+        for line in explanation.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            m = re.match(r'^#{1,3}\s+(.+)$', stripped)
+            if m:
+                heading = m.group(1).strip()
+                heading = re.sub(rf'^Page\s+{int(page_number)}\s*[—–\-:]\s*', '', heading, flags=re.IGNORECASE).strip()
+                heading = heading.replace("**", "").strip(" -—–:")
+                if heading and not re.match(rf'^Page\s+{int(page_number)}$', heading, flags=re.IGNORECASE):
+                    return heading[:75].rstrip() + ("…" if len(heading) > 75 else "")
+                break
+
+    # 2. Derive concise heading/topic from extracted PDF text (only genuine heading-like lines,
+    #    never leaking raw body sentences or single-token identifiers).
+    if not page_text or not page_text.strip():
+        return ""
+
+    candidates: List[str] = []
+    for raw_line in page_text.splitlines():
+        line = re.sub(r'\s+', ' ', raw_line).strip()
+        if not line:
+            continue
+        # Skip bare page numbers, symbols only, URLs, or single-token underscore identifiers
+        if (
+            re.match(r'^\d+$', line)
+            or re.match(r'^[\W_]+$', line)
+            or re.match(r'^https?://', line, flags=re.IGNORECASE)
+            or (" " not in line and "_" in line)
+        ):
+            continue
+        # Only consider short heading-like lines (not full prose sentences)
+        if len(line) > 75 or (line.endswith(".") and not re.match(r'^(Chapter|Section|Part|Appendix)\b', line, flags=re.IGNORECASE)):
+            continue
+        candidates.append(line)
+        if len(candidates) >= 2:
+            break
+
+    if not candidates:
+        return ""
+
+    first = candidates[0].strip(" -—–:")
+    # Combine short section/chapter markers like "Chapter 1" + "Preface"
+    if len(candidates) >= 2 and re.match(r'^(Chapter|Section|Part|Appendix)\s+[\dA-Za-z]+$', first, flags=re.IGNORECASE):
+        second = candidates[1].strip(" -—–:")
+        if second and len(second) <= 60:
+            topic = f"{first}: {second}"
+        else:
+            topic = first
+    else:
+        topic = first
+
+    # Trim cleanly on a word boundary if long
+    max_len = 72
+    if len(topic) > max_len:
+        truncated = topic[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-—–")
+        topic = (truncated or topic[:max_len]) + "…"
+    return topic
+
+
 def _enrich_pages_with_explanations(pages: List[Dict[str, Any]], stored_filename: str) -> List[Dict[str, Any]]:
     """
-    Enriches page dictionaries with cached AI walkthrough explanations from SQLite.
+    Enriches page dictionaries with cached AI walkthrough explanations from SQLite
+    and concise topic titles for page-by-page accordion headers.
     """
     cached_map = get_document_page_explanations(stored_filename)
     for p in pages:
-        cached = cached_map.get(p["page_number"])
-        p["explanation"] = cached["explanation"] if cached else None
+        page_num = p["page_number"]
+        cached = cached_map.get(page_num)
+        explanation = cached["explanation"] if cached else None
+        p["explanation"] = explanation
         p["explanation_model"] = cached["model_used"] if cached else None
+        topic = _extract_page_topic(page_num, p.get("text") or "", explanation)
+        p["topic_title"] = topic
+        p["display_title"] = f"Page {page_num} — {topic}" if topic else f"Page {page_num}"
     return pages
 
 
@@ -478,7 +553,7 @@ def upload_pdf():
 
     # Persist document metadata and content hash in SQLite database with current_user ownership
     try:
-        insert_document(
+        doc_id = insert_document(
             filename=safe_filename,
             original_filename=file.filename,
             page_count=extraction_result["total_pages"],
@@ -506,6 +581,44 @@ def upload_pdf():
                 )
         flash("A database error occurred while registering the document. Please try again.", "error")
         return redirect(url_for("pdf.index"))
+
+    # Trigger best-effort semantic indexing for hybrid RAG (never fails a valid upload).
+    # Skipped in TESTING mode unless explicitly enabled via AUTO_INDEX_ON_UPLOAD=True.
+    auto_index_enabled = current_app.config.get(
+        "AUTO_INDEX_ON_UPLOAD",
+        not current_app.config.get("TESTING", False),
+    )
+    if auto_index_enabled and extraction_result.get("has_extractable_text") and doc_id:
+        try:
+            from ai.indexing_service import ensure_document_indexed
+            index_status = ensure_document_indexed(
+                document_id=doc_id,
+                file_path=destination_path,
+            )
+            if index_status.get("indexed"):
+                logger.info(
+                    "[PERF] Upload Semantic Indexing Complete | User: %s | DocID: %s | Chunks: %d | Fresh: %s",
+                    current_user.id,
+                    doc_id,
+                    index_status.get("chunk_count", 0),
+                    index_status.get("freshly_indexed", False),
+                )
+            else:
+                logger.warning(
+                    "[INDEXING] Post-upload semantic indexing skipped/failed for DocID=%s (%s): %s. "
+                    "Keyword retrieval remains available.",
+                    doc_id,
+                    safe_filename,
+                    index_status.get("error") or "unknown error",
+                )
+        except Exception as idx_exc:
+            logger.warning(
+                "[INDEXING] Unexpected post-upload indexing error for DocID=%s (%s): %s. "
+                "Keyword retrieval remains available.",
+                doc_id,
+                safe_filename,
+                idx_exc,
+            )
 
     total_upload_ms = (time.perf_counter() - upload_t0) * 1000
     logger.info(

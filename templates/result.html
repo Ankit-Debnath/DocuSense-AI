@@ -378,7 +378,7 @@
                 <summary class="page-accordion-summary">
                     <div class="summary-left">
                         <span class="accordion-arrow">›</span>
-                        <span class="page-heading-title" id="page-heading-{{ page.page_number }}">Page {{ page.page_number }}</span>
+                        <span class="page-heading-title" id="page-heading-{{ page.page_number }}">{{ page.display_title or ('Page ' ~ page.page_number) }}</span>
                         {% if page.explanation %}
                             <span class="page-ai-badge" id="page-badge-{{ page.page_number }}" title="AI Explanation Available">&#10003; Explained</span>
                         {% else %}
