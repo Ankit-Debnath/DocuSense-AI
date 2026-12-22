@@ -9,6 +9,7 @@ import html
 import json
 import logging
 import os
+import queue
 import random
 import re
 import sys
@@ -435,18 +436,80 @@ def _with_attempt_timeout_config(
 
     bounded_ms = max(1000, int(max(1.0, remaining_seconds) * 1000))
     try:
-        http_opts = types.HttpOptions(timeout=bounded_ms)
+        http_opts = types.HttpOptions(
+            timeout=bounded_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
         if gen_config is None:
             return types.GenerateContentConfig(http_options=http_opts)
         if hasattr(gen_config, "model_copy"):
             return gen_config.model_copy(update={"http_options": http_opts})
         if isinstance(gen_config, dict):
             updated = dict(gen_config)
-            updated["http_options"] = {"timeout": bounded_ms}
+            updated["http_options"] = {
+                "timeout": bounded_ms,
+                "retry_options": {"attempts": 1},
+            }
             return updated
     except Exception:
         return gen_config
     return gen_config
+
+
+DEFAULT_MAX_CONCURRENT_GEMINI_WORKERS = 4
+_gemini_worker_semaphore = threading.BoundedSemaphore(DEFAULT_MAX_CONCURRENT_GEMINI_WORKERS)
+
+
+def _run_with_deadline(
+    call_fn: Callable[[], Any],
+    timeout_seconds: float,
+    operation_label: str = "Gemini API call",
+) -> Any:
+    """
+    Executes a blocking SDK call inside a bounded pool of daemon threads and enforces
+    a hard total wall-clock deadline via Queue.get(timeout=...). Prevents hung reads,
+    slow DNS, or SDK continuation loops from blocking indefinitely while capping live
+    background threads under repeated timeouts.
+    """
+    if not _gemini_worker_semaphore.acquire(blocking=False):
+        raise TimeoutError(
+            f"{operation_label} could not start because too many Gemini requests are still completing. Please try again shortly."
+        )
+
+    effective_timeout = max(0.05, float(timeout_seconds))
+    result_q: "queue.Queue[Tuple[bool, Any]]" = queue.Queue(maxsize=1)
+
+    def _worker() -> None:
+        try:
+            outcome = (True, call_fn())
+        except Exception as exc:
+            outcome = (False, exc)
+        else:
+            pass
+        try:
+            result_q.put_nowait(outcome)
+        except queue.Full:
+            pass
+        finally:
+            _gemini_worker_semaphore.release()
+
+    try:
+        thread = threading.Thread(target=_worker, name="gemini-deadline-worker", daemon=True)
+        thread.start()
+    except Exception:
+        _gemini_worker_semaphore.release()
+        raise
+
+    try:
+        ok, payload = result_q.get(timeout=effective_timeout)
+    except queue.Empty:
+        raise TimeoutError(
+            f"{operation_label} exceeded total wall-clock deadline of {effective_timeout:.1f}s."
+        )
+
+    if ok:
+        return payload
+    raise payload
 
 
 def _generate_content_with_fallback(
@@ -482,6 +545,13 @@ def _generate_content_with_fallback(
         effective_config = _with_attempt_timeout_config(gen_config, remaining)
         if effective_config is not None:
             attempt_kwargs["config"] = effective_config
+        if allow_fallback and remaining is not None:
+            per_attempt_timeout = min(float(get_timeout_seconds()), max(1.0, remaining))
+            return _run_with_deadline(
+                lambda: active_client.models.generate_content(**attempt_kwargs),
+                timeout_seconds=per_attempt_timeout,
+                operation_label=f"{operation_label} ({target_model})",
+            )
         return active_client.models.generate_content(**attempt_kwargs)
 
     try:
@@ -1675,6 +1745,7 @@ CRITICAL FACTUAL RELIABILITY RULES:
    - "page_number": The exact 1-based page number where the evidence is found.
    - "supporting_quote": An exact verbatim excerpt copied directly from that evidence passage (do not add outside quotation marks, ellipses, or alter words).
 5. Factual Integrity: Never invent facts or citations. If evidence is insufficient, do not attempt to answer from outside knowledge.
+6. Ordered Lists: When a question asks for numbered or bulleted items stated in the document, include ALL items found in the retrieved passages and preserve their EXACT original numbering and order without omitting, merging, or reordering items.
 
 ADAPTIVE RESPONSE STRUCTURE:
 Assess the scope and intent of the user's inquiry and structure your response in the "answer" field accordingly:
@@ -1744,7 +1815,8 @@ User Question:
             "and set 'insufficient_evidence': true and 'citations': [].\n"
             "4. Page Citations: Cite specific source page numbers (e.g. [Page 4] or [Pages 3–5]) alongside every key claim.\n"
             "5. Structured Citations: In the 'citations' field, provide citation objects with 'evidence_id', 'page_number', and 'supporting_quote' (an exact verbatim excerpt from that passage).\n"
-            "6. Factual Integrity: Never invent facts, page numbers, or citations. If evidence is insufficient, do not attempt to answer from outside knowledge."
+            "6. Factual Integrity: Never invent facts, page numbers, or citations. If evidence is insufficient, do not attempt to answer from outside knowledge.\n"
+            "7. Ordered Lists: When asked for numbered or bulleted items from the document, include all items and preserve their exact original order and labels."
         )
 
         gen_config = None

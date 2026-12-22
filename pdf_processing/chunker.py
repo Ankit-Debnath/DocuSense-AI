@@ -5,6 +5,7 @@ and provides passage retrieval for grounded question answering.
 Features semantic sentence- and paragraph-preserving text splitting.
 """
 
+import math
 import os
 import re
 from typing import Any, Dict, List, Optional
@@ -325,22 +326,73 @@ def retrieve_relevant_chunks(
         if len(distributed) == top_k:
             return distributed
 
-    query_tokens = [t for t in _tokenize(query) if t not in STOPWORDS]
-    if not query_tokens:
-        query_tokens = _tokenize(query)
+    # Extract quoted phrases (e.g. 'Every chapter follows the same pattern') for exact phrase matching
+    quoted_phrases = [
+        re.sub(r'\s+', ' ', m.group(1) or m.group(2)).strip().lower()
+        for m in re.finditer(r"'([^']{4,})'|\"([^\"]{4,})\"", query)
+    ]
+
+    raw_query_tokens = [t for t in _tokenize(query) if t not in STOPWORDS]
+    if not raw_query_tokens:
+        raw_query_tokens = _tokenize(query)
+    unique_query_tokens = list(dict.fromkeys(raw_query_tokens))
+
+    # Pre-tokenize each chunk using word boundaries (avoids false substring hits like 'part' in 'particular')
+    num_chunks = len(chunks)
+    chunk_term_counts: List[Dict[str, int]] = []
+    chunk_norm_texts: List[str] = []
+    doc_freq: Dict[str, int] = {tok: 0 for tok in unique_query_tokens}
+
+    for chunk in chunks:
+        text_raw = chunk.get("text", "")
+        norm_text = re.sub(r'\s+', ' ', text_raw).strip().lower()
+        chunk_norm_texts.append(norm_text)
+        counts: Dict[str, int] = {}
+        for tok in _tokenize(text_raw):
+            counts[tok] = counts.get(tok, 0) + 1
+        chunk_term_counts.append(counts)
+        for q_tok in unique_query_tokens:
+            if q_tok in counts:
+                doc_freq[q_tok] += 1
+
+    # Detect whether the query asks about a numbered or bulleted list
+    q_lower = query.lower()
+    asks_for_list = any(
+        kw in q_lower for kw in ("numbered", "list", "listed", "steps", "items", "points", "parts", "pattern")
+    )
 
     scored_chunks = []
-    for chunk in chunks:
-        chunk_text_lower = chunk["text"].lower()
-        score = 0
-        for token in query_tokens:
-            count = chunk_text_lower.count(token)
-            if count > 0:
-                score += 1 + count * 0.5  # Weight term occurrences
+    for idx, chunk in enumerate(chunks):
+        counts = chunk_term_counts[idx]
+        norm_text = chunk_norm_texts[idx]
+        score = 0.0
+        matched_distinct = 0
+
+        for q_tok in unique_query_tokens:
+            tf = counts.get(q_tok, 0)
+            if tf > 0:
+                matched_distinct += 1
+                idf = math.log((num_chunks + 1.0) / (doc_freq[q_tok] + 1.0)) + 1.0
+                score += idf * (1.0 + math.log(1.0 + min(tf, 10)))
+
+        # Reward high coverage of distinct query terms
+        if unique_query_tokens and matched_distinct > 0:
+            score += 2.0 * (matched_distinct / float(len(unique_query_tokens)))
+
+        # Strong bonus for exact quoted phrases
+        for phrase in quoted_phrases:
+            if phrase and phrase in norm_text:
+                score += 8.0
+
+        # Modest bonus when query asks for a list/parts and chunk contains >= 2 numbered list items
+        if asks_for_list and score > 0:
+            numbered_lines = len(re.findall(r'(?m)^\s*\d+[.)]\s+\S', chunk.get("text", "")))
+            if numbered_lines >= 2:
+                score += 2.0
 
         scored_chunks.append((score, chunk))
 
-    # Sort descending by score
+    # Sort descending by score (Python sort is stable, preserving document order on ties)
     scored_chunks.sort(key=lambda item: item[0], reverse=True)
 
     # Return top_k with positive score, or fallback to first chunks if no terms matched

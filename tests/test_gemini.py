@@ -358,12 +358,15 @@ startxref
         self.assertIn("Document condensed from 5 pages", text)
 
     def test_client_timeout_configured(self):
-        """Test that create_gemini_client configures the http_options timeout."""
+        """Test that create_gemini_client configures http_options timeout and disables hidden SDK retries."""
         with patch("google.genai.Client") as mock_client_cls:
             create_gemini_client(api_key="mock_key", timeout_seconds=25)
             mock_client_cls.assert_called_once_with(
                 api_key="mock_key",
-                http_options={"timeout": 25000}
+                http_options={
+                    "timeout": 25000,
+                    "retry_options": {"attempts": 1},
+                },
             )
 
     def test_path_traversal_protection_on_summarize_and_ask(self):

@@ -255,7 +255,13 @@ def create_gemini_client(api_key: Optional[str] = None, timeout_seconds: Optiona
     timeout_ms = int(timeout * 1000)
 
     try:
-        return genai.Client(api_key=resolved_key, http_options={"timeout": timeout_ms})
+        return genai.Client(
+            api_key=resolved_key,
+            http_options={
+                "timeout": timeout_ms,
+                "retry_options": {"attempts": 1},
+            },
+        )
     except TypeError:
         # Fallback for environments or mocks not supporting http_options kwarg
         return genai.Client(api_key=resolved_key)

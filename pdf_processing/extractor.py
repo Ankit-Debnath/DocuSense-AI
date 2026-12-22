@@ -4,12 +4,47 @@ Handles extracting text, page numbers, and character metrics from PDF files usin
 Enforces configurable maximum page and character limits to protect against resource exhaustion.
 """
 
+import re
 from typing import Any, Dict, List, Optional
 import pypdf
 from pypdf.errors import PdfReadError
 
 DEFAULT_MAX_PDF_PAGES = 100
 DEFAULT_MAX_EXTRACTED_CHARACTERS = 250000
+
+
+def _clean_layout_text(raw_text: str) -> str:
+    """
+    Normalizes pypdf layout-mode output by collapsing excessive horizontal padding
+    and blank lines while preserving paragraph breaks and numbered/bulleted list indentation.
+    """
+    if not raw_text:
+        return ""
+    lines: List[str] = []
+    for ln in raw_text.splitlines():
+        s = ln.rstrip()
+        if not s.strip():
+            lines.append("")
+            continue
+        m = re.match(r'^(\s{0,4})(.*)$', s)
+        indent, body = m.group(1), m.group(2)
+        body = re.sub(r'[ \t]{2,}', ' ', body).strip()
+        is_list_item = bool(re.match(r'^(\d+[.)]|[-*•])\s+', body))
+        lines.append((indent if is_list_item else "") + body)
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
+
+
+def _extract_page_text(page: Any) -> str:
+    """
+    Extracts clean text from a single pypdf page object.
+    Prefers extraction_mode='layout' to prevent PDF kerning splits (e.g. 'PyT orch', 'V AEs')
+    and preserve paragraph/list structure, falling back to default extract_text() if unsupported.
+    """
+    try:
+        raw_text = page.extract_text(extraction_mode="layout") or ""
+        return _clean_layout_text(raw_text)
+    except TypeError:
+        return page.extract_text() or ""
 
 
 def get_max_pdf_pages() -> int:
@@ -141,7 +176,7 @@ def extract_single_page_from_pdf(
                 return result
 
             try:
-                page_text = reader.pages[page_number - 1].extract_text() or ""
+                page_text = _extract_page_text(reader.pages[page_number - 1])
             except Exception:
                 result["error"] = f"Unable to extract text from page {page_number}."
                 return result
@@ -222,7 +257,7 @@ def extract_text_from_pdf(
 
             for index, page in enumerate(reader.pages, start=1):
                 try:
-                    page_text = page.extract_text() or ""
+                    page_text = _extract_page_text(page)
                 except Exception:
                     page_text = ""
 

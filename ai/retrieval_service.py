@@ -407,7 +407,7 @@ def retrieve_hybrid_chunks(
     # 1. Lexical Retrieval (Retriever A)
     lexical_chunks: List[Dict[str, Any]] = []
     try:
-        raw_chunks = chunk_extracted_pages(non_empty_pages, chunk_size=1000, chunk_overlap=150)
+        raw_chunks = chunk_extracted_pages(non_empty_pages)
         lexical_chunks = retrieve_relevant_chunks(raw_chunks, cleaned_query, top_k=candidate_pool_size)
     except Exception as exc:
         logger.warning("Lexical chunk retrieval encountered error: %s", exc)
